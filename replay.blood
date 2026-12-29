@@ -1,0 +1,123 @@
+/// A saved conversation of many turns, answered again from the same start each time, to see what a change does to its speed and its words.
+///
+/// The folder has `ids`, the tokens with commas between them, and `turns`, a line for each answer with its first token and how many it has;
+/// `check/replay.py make` writes both. The first replay reads the conversation and saves for each answer what the model remembered before it, and
+/// which experts were where on the card. Later ones start from that.
+namespace qwen4
+
+/// Free for other programs, so that a start still fits on another day.
+const LEFT_FREE: u64 = 268435456
+
+@derive(Copy)
+struct Turn { from: u64, long: u64 }
+
+/// Answers turns `first` to `last`, counted from 1. If `forced`, the model gets the saved answer word by word, without guesses, and says at each what
+/// it would have written. Otherwise it writes as many words itself, as in the server. `real` is both: it gets the saved answer, but takes it in as the
+/// server does, with guesses, and only the best words leave the card. Without saved starts it goes once through the whole conversation and saves none.
+fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last: u64, forced: bool, real: bool) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { ModelError, GpuError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let (ids, turns): (Vec<u32>, Vec<Turn>) = ([], [])
+    for t in std.sys.Fs.read_text("$folder/ids")?.split(",") { ids.push(std.num.parse_u64(t.trim())?.to_u32()) }
+    for line in std.sys.Fs.read_text("$folder/turns")?.lines() {
+        let two = line.split(" ")
+        if two.len() != 2 { fail ModelError { why: "a line of $folder/turns is not two numbers" } }
+        let t = Turn { from: std.num.parse_u64(two[0])?, long: std.num.parse_u64(two[1])? }
+        if t.from == 0 || t.long == 0 || t.from + t.long > ids.len() { fail ModelError { why: "an answer in $folder/turns is outside of the conversation" } }
+        turns.push(t)
+    }
+    let m = Model.load(file, info, bits)?
+    let shape = m.shape()
+    let is_new = !std.sys.Fs.exists("$folder/room")?
+    let room = if is_new { m.cache.end - m.cache.at - LEFT_FREE } else { std.num.parse_u64(std.sys.Fs.read_text("$folder/room")?)? }
+    if !m.limit(room) { fail ModelError { why: "the card has less free memory than when this conversation was saved" } }
+    shape.end = m.cache.end
+    // The experts of the layer that guesses.
+    while m.warm(file)? {}
+    let (done, loaded, words, all_ns): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for k in 0..turns.len() {
+        let t = turns[k]
+        if !is_new && (k + 1 < first || k + 1 > last) { continue }
+        let (start, kept) = (std.sys.Clock.now(), t.from - 1)
+        let moved: u64 = 0
+        if is_new {
+            let _ = m.read(file, ids[done..kept])?
+            if !real {
+                m.keep()?
+                let state: Vec<u8> = Vec.filled(shape.state_bytes, 0u8)
+                Gpu.read(mut state, shape.copy)?
+                std.sys.Fs.write("$folder/state-${k + 1}", state)?
+                std.sys.Fs.write("$folder/experts-${k + 1}", m.lineup())?
+            }
+        } else {
+            m.expect_talk(kept)?
+            // Since the turn before, those that it wrote to are different.
+            for i in loaded..(kept + PIECE - 1) / PIECE { bring_part("$folder/piece-$i", shape.piece_bytes, shape.end - (i + 1) * shape.piece_bytes)? }
+            loaded = kept / PIECE
+            bring_part("$folder/state-${k + 1}", shape.state_bytes, shape.copy)?
+            m.adopt(ids[..kept])?
+            moved = m.line_up(file, std.sys.Fs.read("$folder/experts-${k + 1}")?)?
+        }
+        m.gain = 0.3f32
+        m.pause = 0
+        let scores = m.read(file, ids[kept..t.from])?
+        let ready_ms = (std.sys.Clock.now() - start) / 1000000
+        let (ns, other, same, brought, guessed, right): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, m.cache.misses, m.guessed, m.right)
+        let (few, plain) = (Few { words: [], scores: [], least: 0.0f32 }, Taste { temperature: 0.0, top_k: 1, top_p: 1.0, seed: 0 })
+        for i in t.from..t.from + t.long {
+            let at = std.sys.Clock.now()
+            let sure: Option<u64> = if few.words.is_empty() { .None } else { plain.choose_few(few, Set.new<u32>(), 0.0) }
+            let next = if sure is .Some(s) { s } else {
+                if scores.is_empty() { scores = m.all_scores()? }
+                best(scores)
+            }
+            ns += std.sys.Clock.now() - at
+            let given = ids[i].to_u64()
+            if next != given { other += 1 } else if other == 0 { same += 1 }
+            if real {
+                // Among the best words, if it is one of them, as the others are still on the card.
+                let place: u64 = 0
+                while place < few.words.len() && few.words[place].to_u64() != given { place += 1 }
+                if place == few.words.len() && scores.is_empty() { scores = m.all_scores()? }
+                let sure = if place < few.words.len() { chance(few.scores, place) } else { chance(scores, given) }
+                std.sys.Stdio.write_out("${k + 1} $given $next $sure\n")?
+            } else if forced || is_new { std.sys.Stdio.write_out("${k + 1} $given $next ${chance(scores, given)}\n")? } else { std.sys.Stdio.write_out("${k + 1} $given $next\n")? }
+            at = std.sys.Clock.now()
+            if (forced || is_new) && !real { scores = m.step(file, [ids[i]])? } else {
+                few = m.next_few(file, if real { ids[i] } else { next.to_u32() })?
+                scores = []
+            }
+            ns += std.sys.Clock.now() - at
+        }
+        done = t.from + t.long
+        words += t.long
+        all_ns += ns
+        std.sys.Stdio.eprintln("turn ${k + 1} at ${t.from}: ready in $ready_ms ms ($moved experts placed), ${t.long} words at ${(t.long * 10000000000 / ns).to_f64() / 10.0} a second, ${if forced || is_new || real { "$other would be another one" } else { "the first $same as saved" }}, ${m.cache.misses - brought} experts brought, ${m.right - right} of ${m.guessed - guessed} guesses right")
+    }
+    if is_new && !real {
+        // Pieces only grow, so those of the whole conversation do for every turn.
+        for i in 0..(done + PIECE - 1) / PIECE {
+            let bytes: Vec<u8> = Vec.filled(shape.piece_bytes, 0u8)
+            Gpu.read(mut bytes, shape.end - (i + 1) * shape.piece_bytes)?
+            std.sys.Fs.write("$folder/piece-$i", bytes)?
+        }
+        // Last, as this is what says that there is a start.
+        std.sys.write_text("$folder/room", "$room")?
+    }
+    if all_ns > 0 { std.sys.Stdio.eprintln("all: $words words at ${(words * 10000000000 / all_ns).to_f64() / 10.0} a second") }
+}
+
+/// The logarithm of the chance that these scores give to the one at `at`.
+fn chance(scores: [f32], at: u64) -> f64 {
+    let (top, sum) = (scores[best(scores)], 0.0f64)
+    for s in scores { sum += std.f64.exp((s - top).to_f64()) }
+    (scores[at] - top).to_f64() - std.f64.ln(sum)
+}
+
+/// Copies a file of `size` bytes to the card, and has the system forget it, as the experts need that memory.
+fn bring_part(path: str, size: u64, to: u64) needs { Gpu, Pages, std.sys.Fs } fails { ModelError, GpuError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    if std.sys.Fs.read_at(fd, 0, size, mut bytes)? < size { fail ModelError { why: "$path is too short" } }
+    Gpu.write(to, bytes.view_of())?
+    Pages.forget(fd.borrow().raw_fd())
+}

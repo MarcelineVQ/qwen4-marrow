@@ -1,0 +1,136 @@
+/// Which token comes next.
+namespace qwen4
+
+/// How freely tokens are chosen. Temperature 0 always takes the best one. `presence` is taken from the scores of tokens that the answer already has.
+@derive(Copy)
+pub struct Taste { temperature: f64, top_k: u64, top_p: f64, seed: u64, presence: f64 = 0.0 }
+
+/// The settings that the model's makers recommend are in its file. The presence penalty is ours: we use and test with it.
+pub fn Taste.of(file: [u8], seed: u64) -> Taste {
+    let k = gguf.get_u32(file, "general.sampling.top_k") ?? (gguf.get_i32(file, "general.sampling.top_k") ?? 20).to_u32()
+    Taste {
+        temperature: (gguf.get_f32(file, "general.sampling.temp") ?? 1.0f32).to_f64(),
+        top_k: std.num.clamp(k.to_u64(), 1, MOST),
+        // 0.95 is kept as 0.94999999 there.
+        top_p: std.f64.round((gguf.get_f32(file, "general.sampling.top_p") ?? 0.95f32).to_f64() * 1000000.0) / 1000000.0,
+        seed,
+        presence: 1.5,
+    }
+}
+
+/// Changes a setting; false if there is no such setting or the value doesn't fit.
+pub fn Taste.set(mut t: Taste, name: str, value: str) -> bool {
+    try {
+        if name == "--seed" {
+            t.seed = std.num.parse_u64(value)?
+            return true
+        }
+        if name == "--top-k" {
+            t.top_k = std.num.parse_u64(value)?
+            return t.top_k >= 1 && t.top_k <= MOST
+        }
+        let x = std.num.parse_f64(value)?
+        if name == "--temperature" {
+            t.temperature = x
+            return x >= 0.0 && x <= 100.0
+        }
+        if name == "--presence-penalty" {
+            t.presence = x
+            return x >= -2.0 && x <= 2.0
+        }
+        if name == "--top-p" {
+            t.top_p = x
+            return x > 0.0 && x <= 1.0
+        }
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow => false,
+    }
+}
+
+// ponytail: the best ones are kept in order in a short list, which is slow for thousands; sort all scores if someone wants top-k off
+const MOST: u64 = 1000
+
+/// The first of the highest scores. All words are looked at while the card waits, so this goes 8 at a time: first how high, then where.
+pub fn best(scores: [f32]) -> u64 {
+    let (top, whole): ([f32; 8], u64) = ([scores[0]; 8], scores.len() / 8 * 8)
+    let i: u64 = 0
+    while i < whole {
+        for k in 0..8 {
+            let v = scores[i + k]
+            top[k] = if v > top[k] { v } else { top[k] }
+        }
+        i += 8
+    }
+    let most = top[0]
+    for k in 1..8 { if top[k] > most { most = top[k] } }
+    for k in whole..scores.len() { if scores[k] > most { most = scores[k] } }
+    for k in 0..scores.len() { if scores[k] == most { return k } }
+    0
+}
+
+/// Whether one of the 8 scores from `i` on is higher than `least`.
+fn any_above(scores: [f32], i: u64, least: f32) -> bool {
+    let found: u32 = 0
+    for k in 0..8 { found |= if scores[i + k] > least { 1 } else { 0 } }
+    found != 0
+}
+
+/// Lowers the scores of tokens that the answer already has.
+pub fn Taste.hold_back(t: Taste, mut scores: [f32], used: Set<u32>) {
+    if t.presence != 0.0 { for u in used.items_view() { scores[u.to_u64()] -= t.presence.to_f32() } }
+}
+
+/// The next token. `draw` is a random number from 0 up to 1. The temperature comes first, then the `top_k` best, then the fewest of those that
+/// have `top_p` of the chances together.
+pub fn Taste.choose(t: Taste, scores: [f32], draw: f64) -> u64 {
+    if t.temperature <= 0.0 || t.top_k == 1 { return best(scores) }
+    let top: Vec<u64> = []
+    let next: u64 = 0
+    while next < scores.len() {
+        // Nearly all words are far from the best ones, so 8 at a time are passed over.
+        if top.len() == t.top_k {
+            let least = scores[top[top.len() - 1]]
+            while next + 8 <= scores.len() && !any_above(scores, next, least) { next += 8 }
+            if next == scores.len() { break }
+        }
+        let i = next
+        next += 1
+        if top.len() == t.top_k && !(scores[i] > scores[top[top.len() - 1]]) { continue }
+        if top.len() < t.top_k { top.push(i) }
+        let at = top.len() - 1
+        while at > 0 && scores[i] > scores[top[at - 1]] {
+            top[at] = top[at - 1]
+            at -= 1
+        }
+        top[at] = i
+    }
+    let (chances, all): (Vec<f64>, f64) = ([], 0.0)
+    for i in top {
+        chances.push(std.f64.exp((scores[i] - scores[top[0]]).to_f64() / t.temperature))
+        all += chances[chances.len() - 1]
+    }
+    let (kept, sum): (u64, f64) = (0, 0.0)
+    while kept < top.len() && (kept == 0 || sum < all * t.top_p) {
+        sum += chances[kept]
+        kept += 1
+    }
+    let left = draw * sum
+    for i in 0..kept {
+        left -= chances[i]
+        if left < 0.0 { return top[i] }
+    }
+    top[kept - 1]
+}
+
+/// The same token as `hold_back` and `choose` would take from all scores, or `None` if the best words are not enough to know it.
+pub fn Taste.choose_few(t: Taste, few: Few, used: Set<u32>, draw: f64) -> Option<u64> {
+    if t.presence < 0.0 { return .None }
+    let scores = few.scores.clone()
+    if t.presence > 0.0 { for i in 0..scores.len() { if used.contains(few.words[i]) { scores[i] -= t.presence.to_f32() } } }
+    let sure: u64 = 0
+    for s in scores { if s > few.least { sure += 1 } }
+    if sure < (if t.temperature <= 0.0 { 1 } else { t.top_k }) { return .None }
+    .Some(few.words[t.choose(scores, draw)].to_u64())
+}

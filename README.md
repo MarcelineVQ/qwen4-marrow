@@ -1,0 +1,272 @@
+# qwen4-marrow
+
+An inference engine for one model, Qwen4-35B-A3B, on one 12 GB NVIDIA card, written from scratch in [Blood](https://github.com/anomalyco/blood) and CUDA.
+Marrow is where blood is made.
+
+The model files are 23 GB, about twice what the card holds. The experts that are needed most stay on the card, the others come from the file when a word
+needs them. It has a chat, a server that works like OpenAI's, and long conversations, which it also keeps on disk.
+
+On an RTX 3060 it writes 133 tokens a second in a long coding session, with thinking and tools.
+
+It is early, and made for one machine: Linux, one card, one conversation at a time, text only.
+
+## Start
+
+You need:
+
+- Linux and an NVIDIA card with 12 GB. Only an RTX 3060 has been tried. About 11 GB of its memory should be free, so close games and other models.
+- 16 GB of memory, and an SSD with 24 GB of room for the model.
+- [Blood](https://github.com/anomalyco/blood) 0.0.26, with `blood` in your `PATH`. It changes quickly, so another version may not build this.
+- Clang 16 or newer, which Blood uses, but not 23.1.0 to 23.1.6: those get some loops wrong, and Blood warns about them. `BLOOD_CC` chooses another one.
+- CUDA 13 with `nvcc`, and g++ 15.
+- The internet for the first build, as Blood then gets the three small packages that this uses.
+
+Get this project, and run everything below in its folder:
+
+    git clone https://github.com/MarcelineVQ/qwen4-marrow
+    cd qwen4-marrow
+
+The model is two files, 23 GB together. The second is its n-gram table, and both are needed; the engine finds the second by the name of the first.
+
+    curl -fL -C - --create-dirs --output-dir models -O "https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF/resolve/main/Qwen4-35B-A3B-Ora-2.6bpw-0000[1-2]-of-00002.gguf"
+
+If the download stops, run the same command again to continue. Or, if you use Hugging Face's own program, `hf`:
+
+    hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF --include "*2.6bpw*" --local-dir models
+
+If you have the files already, don't link them into this folder, as Blood refuses links; leave them where they are and use that path below.
+
+Then build and chat:
+
+    ./build.sh
+    build/qwen4-marrow models/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf build/kernels.fatbin
+
+One question on a line, Ctrl+D ends it. The model thinks before it answers; `--no-think` at the end of the command turns that off.
+
+Without other settings it uses those that we use and test with: temperature 1.0, top-k 20 and top-p 0.95, which come from the model's own file, and a presence penalty of 1.5, which keeps it from
+repeating itself. `--temperature`, `--top-k`, `--top-p` and `--presence-penalty` change them.
+
+For other programs, such as a coding agent, write the path of the model into `models.toml`, which the build has made, and start [the server](#server). 8116 is its port, and after 1800 seconds without requests it frees the card:
+
+    build/qwen4-marrow --serve models.toml build/kernels.fatbin 8116 1800
+
+To use it in [Pi](https://github.com/earendil-works/pi), put this into `~/.pi/agent/models.json`, or add the part `"qwen4-marrow"` to the providers that are already there. Then choose the model with `/model`.
+The `id` is the model's name in `models.toml`:
+
+    {
+      "providers": {
+        "qwen4-marrow": {
+          "baseUrl": "http://127.0.0.1:8116/v1",
+          "api": "openai-completions",
+          "apiKey": "none",
+          "compat": {
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": false,
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": {
+              "enable_thinking": { "$var": "thinking.enabled" },
+              "reasoning_effort": { "$var": "thinking.effort" },
+              "preserve_thinking": true
+            }
+          },
+          "models": [
+            {
+              "id": "Qwen4-35B-A3B",
+              "reasoning": true,
+              "input": ["text"],
+              "contextWindow": 196608,
+              "maxTokens": 32768,
+              "thinkingLevelMap": { "off": "off", "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh" }
+            }
+          ]
+        }
+      }
+    }
+
+## Speed
+
+Every engine did the same long coding task on [our machine](#the-machine): writing a small database in Python with the coding agent [Pi](https://github.com/earendil-works/pi), in five stages, with thinking, tools, and
+one conversation that grows until Pi has to shorten it. One run each.
+
+| Engine | Writing | at 0 to 50K | 50 to 100K | 100 to 150K | 150 to 200K | Reading, long | Reading, 2 to 30K | Usual wait | Busy, tokens written | Hidden tests | Measured |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **qwen4-marrow**, 8 bits `fd6bf09` | **133** | 132 | 141 | 130 | 125 | 1,285 | 973 | 0.38 s | 32 min for 229,335 | 55 of 72 | 2026-12-29 |
+| **qwen4-marrow**, 16 bits `c98e2be` (older) | 97 | 101 | 104 | 88 | 85 | 1,086 | 883 | 0.66 s | 37 min for 187,280 | 58 of 72 | 2026-12-28 |
+| [NInfer-all](https://github.com/iamwavecut/ninfer-all) `aa3e993` | 70 | 77 | 65 | 69 | 71 | 1,368 | 755 | 0.74 s | 64 min for 244,244 | 56 of 72 | 2026-12-28 |
+| [PolyStrata](https://github.com/simplexai-labs/PolyStrata) v0.2.20-poly.16 | 58 | 77 | 63 | 54 | 40 | 723 | 523 | 3.06 s | 117 min for 345,719 | 64 of 72 | 2026-12-28 |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | | | | | | | | | *still to come* | | |
+
+The numbers of our own versions, such as `fd6bf09`, are from the time before the first release and only tell them apart. Writing and reading are in tokens a second; 0 to 50K and so on is how long the conversation was. "Usual wait" is the middle wait for the first word after a short message. "Hidden tests" are 72 tests of the
+finished program that the model never saw.
+
+- **8 bits is the default.** The row with 16 bits is from an older version of this engine, before many of the changes for speed, so the gap between the two rows is not only that of 8 and 16 bits.
+  With the same version it is about 25%.
+- **All of them ran the same weights** (Ora 2.6bpw, [below](#the-model)); NInfer and PolyStrata use a converted copy.
+- **The hidden tests don't rank the engines.** Two runs of our own engine passed 60 and 55. Both started word for word the same, until a list of files showed another time of day; from there
+  they went different ways. The speeds are much steadier, as they come from hundreds of answers.
+
+### qwen4_fast, which can't be compared directly
+
+| Engine | Writing | at 0 to 50K | 50 to 100K | 100 to 150K | 150 to 200K | Reading, long | Reading, 2 to 30K | Usual wait | Busy, tokens written | Hidden tests | Measured |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) `d0e0fcf`, changed by us | 47 | 46 | 48 | 50 | 46 | 1,697 | 823 | 2.07 s | 81 min for 214,536 | 62 of 72 | 2026-12-28 |
+
+This is how it runs on our computer, not how fast it can be:
+
+- **Another, larger model file:** its author's 3-bit one with 15.0 GB, where the others ran one with 11.9 GB. It can't load ours, and we can't load its. Fewer experts fit on the card that way.
+- **Its low-memory mode:** the normal one needs more than our 16 GB, so we added a switch for it.
+- **The n-gram table came from the disk**, which its author keeps in memory.
+- **The computer was in use** by its owner during the run.
+
+It reads long texts faster than any other engine here, and in short tests it writes faster than ours.
+
+### Why a long coding task and not a short benchmark?
+
+Short tests such as HumanEval are useful for checking an engine and for comparing versions of it, but they show its best case: a nearly empty conversation, short answers, no thinking, and always the
+likeliest word. Daily work with a coding agent is different: long thinking, tools, some randomness, and a conversation that grows to well over 100,000 tokens. The same engine can be several times slower there.
+
+| | qwen4_fast | qwen4-marrow `83a5dd2` |
+|---|---|---|
+| 41 problems of HumanEval | 210 | 195 |
+| Four prompts of qwen4_fast's author, model just loaded | 93 | 87 |
+| The coding task above | 47 | 109 |
+
+All in tokens a second on our RTX 3060, with the model files and settings above; for HumanEval, qwen4_fast had 8,192 tokens of context, as its author measures it, and ours 196,608. So it is ahead in the short tests. None of these
+numbers is wrong; they answer different questions. We build for the last one.
+
+### Edits that quoted the file wrongly
+
+To change a file, the model has to quote the old text exactly, or the edit is refused and it has to try again.
+
+| Engine | The conversation is kept in | Edits | Quoted wrongly | Share |
+|---|---|---|---|---|
+| qwen4-marrow `83a5dd2` and `fd6bf09`, two runs | 8 bits | 151 | 2 and 9 | 7% |
+| qwen4-marrow `c98e2be` | 16 bits | 57 | 2 | 4% |
+| NInfer-all | 4 bits | 57 | 7 | 12% |
+| PolyStrata | its default | 47 | 3 | 6% |
+| qwen4_fast | 4 bits | 80 | 6 | 8% |
+
+These are few cases, and our two runs show how far chance goes: both versions calculate the same to the last digit. Ours also keeps the presence penalty that Pi asks for inside tool calls, which NInfer
+leaves out there.
+
+### Why 8 bits
+
+8 bits for the conversation take half the room of 16, so more experts stay on the card. Whether that costs accuracy, we measured without any chance in it: both got the same two finished coding conversations, up to 179,000 tokens long,
+and had to say at 48,973 places which word they expect next.
+
+| The real word was the first choice | Places | 8 bits | 16 bits |
+|---|---|---|---|
+| All | 48,973 | 95.00% | 94.99% |
+| Quoting old code | 11,770 | 99.63% | 99.66% |
+| Writing new code | 24,341 | 98.79% | 98.80% |
+| Writing whole files | 6,062 | 95.35% | 95.27% |
+| Thinking | 3,930 | 76.77% | 76.39% |
+
+There is no measurable difference, also not at the end of the long conversations, and with the same words 8 bits wrote about 25% faster (150 against 120 tokens a second). One limit: the engine with 8 bits had written both conversations,
+which may favour it a little. `conversation-bits = 16` in `models.toml` goes back to 16.
+
+## The machine
+
+What the numbers above come from, and what was really free on it:
+
+| | On paper | Really there |
+|---|---|---|
+| Card | NVIDIA RTX 3060, 12 GB, PCIe 3.0 x16 | 11.0 GiB free with a desktop running. The engine takes 10.6 GiB of it, for weights, experts and the conversation |
+| Memory | 16 GB DDR3 | about 11 GB available. The engine itself needs about 0.15 GB. Linux uses free memory to keep parts of the model file, about 7 GB in a short test, and gives it back when others need it |
+| Processor | Intel i7-4770K, 4 cores, from 2013 | hands out work, and calculates almost nothing |
+| Disk | Samsung 870 EVO, SATA | about 0.5 GB/s; the model is read from here |
+| System | Arch Linux, driver 620.73, CUDA 13.5 | |
+
+So it is meant for a computer with a 12 GB card, not much memory and an ordinary SSD. With less free memory, more comes from the disk, and both reading and
+writing get slower. Other cards have not been tried. `build.sh` compiles for the card that it finds.
+
+## The model
+
+Tested with exactly these files:
+
+| File | What is in it | Size | SHA-256 |
+|---|---|---|---|
+| `Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf` | the model itself | 11.87 GB | `76d60580d7a213024e579e729b12a2d9405ed359b08aa3073ef8094617738558` |
+| `Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf` | the n-gram table | 11.52 GB | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+
+Both are in [oracomputing/Qwen4-35B-A3B-Ora-GGUF](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF), made from [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B).
+Put them in one folder, on an SSD; [Start](#start) has the commands.
+
+Other GGUF files of this model may work if their experts are in one of the formats Q4_K, Q5_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or IQ4_XS, but have not been tried. Other models don't work.
+
+## What it does differently
+
+Most of what makes this possible is not our idea. Keeping only the busy experts on the card, taking a long text through one layer after the other, guessing with the model's own
+extra layer, and copying repeated text as a guess are all in NInfer too. These are the parts that we worked out for ourselves; where we compared them with another engine, it says so:
+
+- **Experts change their order on the way in.** A GGUF file keeps the codes, signs and scales of the same weights in different places, which is small but slow to take apart. When an expert reaches the card,
+  a small program puts it in the order in which the threads want it, in 3 to 4 microseconds a matrix. The programs that use it then take 25 to 40% less time, every bit of the result is the same, and writing is 6 to 7%
+  faster. NInfer's documentation says that it keeps the stored arrangement, and PolyStrata's packs hold the pieces as they are in the file. We haven't checked llama.cpp for this.
+- **The card finds its experts itself.** It keeps a table of where each one is, starts at once with those it has, and tells the processor which are missing. Those are brought while it works.
+- **The word table stays on the disk**, as a word needs one row of it. Together with smaller tables for choosing experts, that makes room for about 320 more experts.
+- **The conversation takes half the room.** What full attention remembers of each word is kept as 8-bit numbers with a scale for each vector, 48 instead of 95 MB for 4,096 tokens, so more experts stay
+  on the card. That makes writing faster and costs no accuracy that we could measure: see [Why 8 bits](#why-8-bits).
+- **The same text gives the same answer.** With temperature 0, a long text gave the same words in every one of our runs, however much of it was still in memory. We took out a shortcut that broke this. Even the scores behind them
+  are the same to the last digit, which `check/change.py` tries.
+- **Any card could be behind it.** The model only talks to a small service, `Gpu`, with 15 calls. CUDA is one layer of it, and the only one so far.
+- **Saving is tested like a database.** The code that keeps conversations is run against a pretend disk that loses power at every single write.
+
+Every layer is compared with a slow, exact version of the model in NumPy.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `main.blood` | the command line |
+| `model.blood` | the model: which programs run on what, and which experts are on the card |
+| `serve.blood`, `models.example.toml` | the server, and the models it offers |
+| `prompt.blood` | from a request to tokens, and from the model's answer to calls of tools |
+| `talks.blood` | keeps long conversations on disk |
+| `taste.blood` | which token comes next: temperature, top-k, top-p |
+| `tokenizer.blood` | text to tokens and back |
+| `model_file.blood` | opens a GGUF model, also one in several files |
+| `gpu.blood` | what the engine needs of a card. Another kind of card needs another `layer` of this and its own programs |
+| `cuda.blood`, `cuda/kernels.cu` | that for NVIDIA |
+| `replay.blood` | answers a saved conversation again, to compare two versions |
+| `check/` | tests with the real model, and tools to compare two versions: [how to check a change](check/README.md) |
+
+`cuda/ggml` has the tables of the GGUF number formats, from llama.cpp (MIT, see its LICENSE), and `cuda/codes.h` some of them in a shorter form. The rest is ours, under the MIT license as well: see `LICENSE`.
+
+## Server
+
+    build/qwen4-marrow --serve models.toml build/kernels.fatbin 8116 1800 [FOLDER]
+
+Other programs then reach it like OpenAI's servers, at `http://127.0.0.1:8116/v1`. `models.toml` has the models; a request picks one by its
+name:
+
+    [Qwen4-35B-A3B]
+    model = "/path/to/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"
+
+The server only listens on this computer. To try it:
+
+    curl http://127.0.0.1:8116/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hello!"}]}'
+
+The settings are optional: `temperature`, `top-k`, `top-p`, `presence-penalty` and `seed`. Without them, the same count as in the chat, and a request can bring its own. The first request loads its model, another name changes it, and after 1800 seconds without requests the card is given back.
+
+| | |
+|---|---|
+| `GET /v1/models` | the models, and which one is loaded |
+| `POST /v1/chat/completions` | answers, also piece by piece, with thoughts and calls of tools |
+| `POST /models/load`, `POST /models/unload` | `{"model": NAME}` |
+| `GET /slots`, `GET /health` | whether it is answering; whether it runs |
+| `POST /apply-template` | the prompt that a request becomes, and its tokens |
+
+A conversation goes on where it was: only what is new is read. It has one conversation on the card, takes one request at a time, reads only text,
+and is set to 196,608 tokens for now, or fewer if the card has less free memory. That is the length we have tested, not a limit of the model, which allows 1,048,576; longer ones are still to be worked on. The conversation takes the memory of experts as it grows, 48 MB for each 4,096 tokens, or 95 MB with `conversation-bits = 16`. `stop` and formats of the answer are refused.
+
+With a `FOLDER`, conversations of 8,192 tokens or more are also kept there, about 12 MB for each 1,000 tokens (23 with 16 bits), and 40 GB in all: then the ones
+that were not used for longest go. They are saved after 3 seconds of quiet, before another one takes their place, before the model is unloaded, and
+after every 32,768 tokens of a long text. Only what is new is added, and the state (66 MB) and the last piece are written again. They can go on
+from any of their last 4 points, also after a restart. Stopping the process does not save: unload first. **The files hold what was said**, so the folder is only for you. `"cache_prompt": false` in a request
+has everything read again.
+
+## Guessing
+
+The model has a small extra layer that guesses the next words. Up to 3 guesses are checked in one go with the next token, and only the right ones
+stay, so the answer is the same as without. If the last words came before in the conversation, what followed them there is the guess instead, up to 7 words. When the guesses don't pay, it stops for 32 tokens. In a token test, `64-` instead of `64`
+goes without guesses.

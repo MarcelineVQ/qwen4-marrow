@@ -1,0 +1,101 @@
+namespace qwen4
+
+// Chances 0.5, 0.3, 0.15 and 0.05 at temperature 1, not in order.
+fn some() -> Vec<f32> { [std.f32.ln(0.15f32), std.f32.ln(0.5f32), std.f32.ln(0.05f32), std.f32.ln(0.3f32)] }
+
+fn counts(t: Taste) -> Vec<u64> {
+    let (r, out): (std.rand.Rng, Vec<u64>) = (std.rand.seeded(7), [0, 0, 0, 0])
+    for _ in 0..20000u64 { out[t.choose(some(), r.range_f64(0.0, 1.0))] += 1 }
+    out
+}
+
+fn near(n: u64, chance: f64) -> bool { std.f64.abs(n.to_f64() / 20000.0 - chance) < 0.015 }
+
+test "tokens come as often as their chances say" {
+    let c = counts(Taste { temperature: 1.0, top_k: 4, top_p: 1.0, seed: 0 })
+    assert near(c[0], 0.15) && near(c[1], 0.5) && near(c[2], 0.05) && near(c[3], 0.3)
+}
+
+test "top-k and top-p leave the unlikely ones out" {
+    let k = counts(Taste { temperature: 1.0, top_k: 2, top_p: 1.0, seed: 0 })
+    assert near(k[1], 0.625) && near(k[3], 0.375) && k[0] + k[2] == 0
+    // 0.5 + 0.3 is less than 0.9, so the third is still in.
+    let p = counts(Taste { temperature: 1.0, top_k: 4, top_p: 0.9, seed: 0 })
+    assert p[2] == 0 && near(p[0], 0.15 / 0.95) && near(p[1], 0.5 / 0.95)
+}
+
+test "a low temperature favours the best token, and 0 always takes it" {
+    // Half the temperature squares the chances: 0.25, 0.09, 0.0225, 0.0025.
+    let c = counts(Taste { temperature: 0.5, top_k: 4, top_p: 1.0, seed: 0 })
+    assert near(c[1], 0.25 / 0.365) && near(c[3], 0.09 / 0.365)
+    assert counts(Taste { temperature: 0.0, top_k: 4, top_p: 1.0, seed: 0 })[1] == 20000
+}
+
+test "settings that don't fit are refused" {
+    let t = Taste { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 0 }
+    assert t.set("--temperature", "0.7") && t.temperature == 0.7
+    assert t.set("--top-k", "5") && t.top_k == 5
+    assert !t.set("--top-k", "0") && !t.set("--top-p", "1.5") && !t.set("--temperature", "-1") && !t.set("--temperature", "warm") && !t.set("--other", "1")
+}
+
+/// How `best` and the list of the best ones were made before they went 8 at a time.
+fn slow_top(scores: [f32], count: u64) -> Vec<u64> {
+    let top: Vec<u64> = []
+    while top.len() < std.num.min(count, scores.len()) {
+        let at = scores.len()
+        for i in 0..scores.len() { if !top.contains(i) && (at == scores.len() || scores[i] > scores[at]) { at = i } }
+        top.push(at)
+    }
+    top
+}
+
+test "8 at a time finds the same words as one at a time, also with equal scores" {
+    verify.property(seed: 9, trials: 3000) { mut t =>
+        let scores: Vec<f32> = []
+        let (kinds, n) = (t.pick(40) + 1, t.pick(70) + 1)
+        for _ in 0..n { scores.push(t.pick(kinds).to_f32() - 20.0f32) }
+        let k = t.pick(12) + 2
+        let top = slow_top(scores, k)
+        // So hot that all of them have nearly the same chance: each draw in the middle of a part must give that one.
+        let hot = Taste { temperature: 100000000.0, top_k: k, top_p: 1.0, seed: 0 }
+        let good = best(scores) == top[0]
+        for i in 0..top.len() { if hot.choose(scores, (i.to_f64() + 0.5) / top.len().to_f64()) != top[i] { good = false } }
+        good
+    }
+}
+
+/// What the card's `best_words` sends, with `keep` words of each part.
+fn sent(scores: [f32], keep: u64) -> Vec<f32> {
+    let (out, part): (Vec<f32>, u64) = ([], scores.len() / PARTS)
+    for p in 0..PARTS {
+        let top = slow_top(scores[p * part..(p + 1) * part], keep)
+        top.sort()
+        for i in top {
+            out.push(scores[p * part + i])
+            out.push((p * part + i).to_f32())
+        }
+    }
+    out
+}
+
+test "the best words of each part give the same token as all scores, or say that they are not enough" {
+    let (sure, asked): (u64, u64) = (0, 0)
+    let r = std.rand.seeded(11)
+    for _ in 0..4000u64 {
+        let (scores, used): (Vec<f32>, Set<u32>) = ([], Set.new<u32>())
+        let kinds = r.range_f64(1.0, 60.0).to_u64()
+        for i in 0..80u64 {
+            scores.push((r.range_f64(0.0, kinds.to_f64()).to_u64()).to_f32() / 2.0f32 - 9.0f32)
+            if r.range_f64(0.0, 1.0) < 0.4 { let _ = used.insert(i.to_u32()) }
+        }
+        let t = Taste { temperature: if kinds % 7 == 0 { 0.0 } else { 1.5 }, top_k: 1 + kinds % 6, top_p: 0.95, seed: 0, presence: if kinds % 3 == 0 { 0.0 } else { 1.5 } }
+        let (few, draw) = (Few.of(sent(scores, 5)), r.range_f64(0.0, 1.0))
+        let found = t.choose_few(few, used, draw)
+        t.hold_back(mut scores, used)
+        if found is .Some(f) {
+            sure += 1
+            assert f == t.choose(scores, draw)
+        } else { asked += 1 }
+    }
+    assert sure > 1000 && asked > 100
+}

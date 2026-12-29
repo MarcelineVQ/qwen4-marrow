@@ -1,0 +1,6 @@
+# The models that `qwen4-marrow --serve` offers. `build.sh` copies this file to `models.toml`; change it there.
+# Settings are those of the command line without the dashes: temperature, top-k, top-p, presence-penalty, seed. What isn't here comes from the
+# model's file, or is 1.5 for presence-penalty, and a request can change it. `conversation-bits = 16` keeps the conversation in 16 bits instead of 8: twice the room and slower
+# writing, for no gain that we could measure.
+[Qwen4-35B-A3B]
+model = "/path/to/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"

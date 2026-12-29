@@ -1,0 +1,264 @@
+/// Conversations on disk, so that a long one can go on without being read again.
+///
+/// A file has a head, the tokens, what the model remembered at up to `POINTS` points (the memories that change with every token), and then the
+/// pieces of the conversation. All of it is always right for the tokens that the file has: more is only added at the end. A point counts once its
+/// number and its sum are written, which is the last step, so losing power leaves the points from before.
+namespace qwen4
+
+/// Changes when a file would mean something else.
+const TALK_MARK: u64 = 0x36306b6c61743471
+const POINTS: u64 = 4
+/// The mark and the number of the model, and for each point how many tokens it has, or 0, and the sum of those.
+const HEAD: u64 = (2 + 2 * POINTS) * 8
+
+/// The sizes and places of what is saved. On the card, piece 0 ends at `end`, and the next ones lie before it.
+@derive(Copy)
+pub struct Shape {
+    pub context: u64, pub piece: u64, pub piece_bytes: u64, pub state_bytes: u64, pub end: u64, pub copy: u64,
+    /// Shorter conversations are read again.
+    pub worth: u64 = 8192,
+    /// All files together get no bigger than this. Those that were not used for longest go.
+    pub most: u64 = 40000000000,
+}
+
+struct Talk { path: str, tokens: Vec<u32>, points: Vec<u64> }
+
+/// What the model remembered after the first `count` tokens of a conversation, whose sum is `sum`. It becomes a point when those are on disk.
+struct Stop { count: u64, sum: u64, state: Vec<u8> }
+
+/// `now` is the file for the conversation that the model has, if its path isn't empty. `stops` are not on disk yet.
+pub struct Talks { folder: str, model: u64, shape: Shape, all: Vec<Talk>, now: Talk, stops: Vec<Stop> }
+
+fn alike(a: [u32], b: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+/// Never 0.
+fn sum_of(tokens: [u32]) -> u64 {
+    let sum: u64 = 1
+    for k in tokens { sum = (sum * 257 + k.to_u64() + 1) % 36028797018963913 }
+    sum + 1
+}
+
+fn state_at(s: Shape, i: u64) -> u64 { HEAD + s.context * 4 + i * s.state_bytes }
+fn piece_at(s: Shape, i: u64) -> u64 { (state_at(s, POINTS) + 4095) / 4096 * 4096 + i * s.piece_bytes }
+
+/// A number for a model: from its name, its size, and its first and last bytes.
+pub fn number_of(name: str, file: [u8]) -> u64 {
+    let part = std.num.min(file.len(), 1 << 20)
+    let sum = file.len()
+    for bytes in [std.bytes.of_str(name), file[..part].to_vec(), file[file.len() - part..].to_vec()] {
+        for b in bytes { sum = (sum * 257 + b.to_u64() + 1) % 36028797018963913 }
+    }
+    sum
+}
+
+/// The conversations with this model in `folder`. Files without a point are left out; they go when room is needed.
+pub fn Talks.open(folder: str, model: u64, shape: Shape) -> Talks needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Talks { folder: folder.clone(), model, shape, all: [], now: Talk { path: "", tokens: [], points: [] }, stops: [] }
+    if folder.is_empty() { return t }
+    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
+    for e in std.sys.Fs.list(folder)? {
+        if !e.name.ends_with(".talk") { continue }
+        let path = "$folder/${e.name}"
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, 0, HEAD, mut head)? < HEAD { continue }
+        let part: Vec<u64> = []
+        for i in 0..HEAD / 8 { part.push(little(head.view_of(), i * 8, 8)) }
+        if part[0] != TALK_MARK || part[1] != model { continue }
+        let (points, most): (Vec<u64>, u64) = ([], 0)
+        for i in 0..POINTS {
+            let n = if part[2 + 2 * i] <= shape.context { part[2 + 2 * i] } else { 0 }
+            points.push(n)
+            most = std.num.max(most, n)
+        }
+        head.clear()
+        let count = std.sys.Fs.read_at(fd, HEAD, most * 4, mut head)? / 4
+        let tokens: Vec<u32> = Vec.with_capacity(count)
+        for i in 0..count { tokens.push(little(head.view_of(), i * 4, 4).to_u32()) }
+        most = 0
+        for i in 0..POINTS {
+            if points[i] > count || sum_of(tokens[..points[i]]) != part[3 + 2 * i] { points[i] = 0 }
+            most = std.num.max(most, points[i])
+        }
+        if most > 0 { t.all.push(Talk { path, tokens: tokens[..most].to_vec(), points: move points }) }
+    }
+    t
+}
+
+/// Writes how many tokens point `i` has. 0 takes it back.
+fn Talks.point(mut t: Talks, fd: std.os.Fd, i: u64, count: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.bytes.Bytes.new()
+    d.push_u64_le(count)
+    d.push_u64_le(if count > 0 { sum_of(t.now.tokens[..count]) } else { 0 })
+    let _ = std.sys.Fs.write_at(fd, 16 + i * 16, d.view_of())?
+    std.sys.Fs.sync(fd, .Ordered)?
+    t.now.points[i] = count
+    let path = t.now.path.clone()
+    t.all.retain { a => a.path != path }
+    t.all.push(t.now.clone())
+}
+
+/// Remembers in memory that a long conversation can go back to the end of `tokens`, for which the card has the copy of the state. `step` saves it later.
+/// ponytail: 66 MB each, until the conversation is saved; to the disk at once if that memory is missed
+pub fn Talks.stop(mut t: Talks, tokens: [u32]) needs { Gpu } fails { GpuError } {
+    if t.folder.is_empty() || tokens.len() < t.shape.worth { return }
+    // The end of the conversation needs a point too.
+    if t.stops.len() == POINTS - 1 { let _ = t.stops.remove(0) catch { std.NotFound { .. } => return } }
+    let state: Vec<u8> = Vec.filled(t.shape.state_bytes, 0u8)
+    Gpu.read(mut state, t.shape.copy)?
+    t.stops.push(Stop { count: tokens.len(), sum: sum_of(tokens), state: move state })
+}
+
+/// Does a small part of saving `kept`, for which the card has the pieces and the copy of the state. False if there is nothing left to do. Unless
+/// `now`, a little more of a conversation waits until there is a piece of it.
+/// ponytail: the last piece and the state are written whole each time, ~115 MB; only the new rows of the piece if that wears the disk too much
+pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
+    let s = t.shape
+    // Those of another conversation, or of an end that was changed, are of no use.
+    t.stops.retain { a => a.count < kept.len() && a.sum == sum_of(kept[..a.count]) }
+    if t.folder.is_empty() || kept.len() < s.worth { return false }
+    let same = alike(kept, t.now.tokens)
+    let other = same < kept.len() && same < t.now.tokens.len()
+    // If the conversation only went back a little, its file goes with it. Otherwise that stays, and this becomes a new one.
+    if t.now.path.is_empty() || (other && same * 4 < t.now.tokens.len() * 3) {
+        t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}.talk", tokens: [], points: Vec.filled(POINTS, 0u64) }
+        same = 0
+        other = false
+    }
+    if same == kept.len() && t.now.points.contains(kept.len()) && t.stops.is_empty() { return false }
+    let last: u64 = 0
+    for p in t.now.points { last = std.num.max(last, p) }
+    if !now && !other && last > 0 && kept.len() > last && kept.len() - last < s.piece { return false }
+    let fd = std.sys.Fs.open(t.now.path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if other {
+        // First the points that need what is about to change.
+        for i in 0..POINTS { if t.now.points[i] > same { t.point(fd, i, 0)? } }
+        t.now.tokens = kept[..same].to_vec()
+    }
+    let from = t.now.tokens.len()
+    let more_to_do = from < kept.len() || t.stops.len() > 0
+    if from < kept.len() {
+        if from == 0 {
+            let head = std.bytes.Bytes.new()
+            for v in [TALK_MARK, t.model] { head.push_u64_le(v) }
+            for _ in 0..POINTS * 2 { head.push_u64_le(0) }
+            let _ = std.sys.Fs.write_at(fd, 0, head.view_of())?
+            // Without this, the name of a new file can be lost, and the file with it.
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(t.folder))?
+        }
+        let i = from / s.piece
+        let end = std.num.min((i + 1) * s.piece, kept.len())
+        let bytes: Vec<u8> = Vec.filled(s.piece_bytes, 0u8)
+        // The layer that guesses remembers a token when the next one is read. So a piece that was saved when its last token was the newest has
+        // leftovers in that place, and is written again.
+        for k in (if from > 0 && from % s.piece == 0 { i - 1 } else { i })..=i {
+            Gpu.read(mut bytes, s.end - (k + 1) * s.piece_bytes)?
+            let _ = std.sys.Fs.write_at(fd, piece_at(s, k), bytes)?
+        }
+        let more = std.bytes.Bytes.new()
+        for k in kept[from..end] { more.push_u32_le(k) }
+        let _ = std.sys.Fs.write_at(fd, HEAD + from * 4, more.view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+        for k in kept[from..end] { t.now.tokens.push(k) }
+    } else {
+        // In the place of the shortest point.
+        let i: u64 = 0
+        for k in 1..POINTS { if t.now.points[k] < t.now.points[i] { i = k } }
+        // First the stops on the way, then the end. A stop doesn't take the place of a longer point.
+        let (count, state): (u64, Vec<u8>) = (kept.len(), [])
+        if t.stops.len() > 0 {
+            let stop = t.stops.remove(0) catch { std.NotFound { .. } => return false }
+            count = stop.count
+            state = move stop.state
+        } else {
+            state = Vec.filled(s.state_bytes, 0u8)
+            Gpu.read(mut state, s.copy)?
+        }
+        if count == kept.len() || (t.now.points[i] < count && !t.now.points.contains(count)) {
+            if t.now.points[i] > 0 { t.point(fd, i, 0)? }
+            let _ = std.sys.Fs.write_at(fd, state_at(s, i), state)?
+            std.sys.Fs.sync(fd, .Ordered)?
+            t.point(fd, i, count)?
+            t.make_room()?
+        }
+    }
+    // The experts need the memory that the system would keep the file in.
+    Pages.forget(fd.borrow().raw_fd())
+    more_to_do
+}
+
+/// Deletes the files of any model that were not used for longest, until the others are small enough. Never the one in use.
+fn Talks.make_room(mut t: Talks) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (files, all): (Vec<(i64, str, u64)>, u64) = ([], 0)
+    for e in std.sys.Fs.list(t.folder)? {
+        if !e.name.ends_with(".talk") { continue }
+        let path = "${t.folder}/${e.name}"
+        let s = std.sys.Fs.stat(path)?
+        all += s.len
+        if path != t.now.path { files.push((s.modified.ns, path, s.len)) }
+    }
+    files.sort_by() { a, b => a.0.cmp(b.0) }
+    for (_, path, size) in files {
+        if all <= t.shape.most { break }
+        std.sys.Fs.remove(path)?
+        all -= size
+        t.all.retain { a => a.path != path }
+    }
+}
+
+/// The file and the point with the most of `prompt`, if that is well over `known` tokens.
+fn Talks.find(t: Talks, prompt: [u32], known: u64) -> Option<(u64, u64)> {
+    let (best, most) = (t.all.len(), known + t.shape.worth / 2)
+    for i in 0..t.all.len() {
+        let same = alike(prompt, t.all[i].tokens)
+        for has in t.all[i].points {
+            if has > most && has <= same && has < prompt.len() {
+                most = has
+                best = i
+            }
+        }
+    }
+    if best < t.all.len() { .Some((best, most)) } else { .None }
+}
+
+/// Brings the pieces and the state of a point to the card. If that isn't possible, the file is not offered again, and nothing on the card counts.
+fn Talks.load(mut t: Talks, which: u64, count: u64) -> bool needs { Gpu, Pages, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+    let (s, found) = (t.shape, t.all[which].clone())
+    let point: u64 = 0
+    while found.points[point] != count { point += 1 }
+    let fd = std.sys.Fs.open(found.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(s.piece_bytes)
+    let pieces = (count + s.piece - 1) / s.piece
+    for i in 0..=pieces {
+        let (at, size, to) = if i < pieces { (piece_at(s, i), s.piece_bytes, s.end - (i + 1) * s.piece_bytes) } else { (state_at(s, point), s.state_bytes, s.copy) }
+        bytes.clear()
+        if std.sys.Fs.read_at(fd, at, size, mut bytes)? < size {
+            t.all.retain { a => a.path != found.path }
+            return false
+        }
+        Gpu.write(to, bytes.view_of())?
+    }
+    Pages.forget(fd.borrow().raw_fd())
+    t.now = move found
+    true
+}
+
+/// Saves everything that isn't yet, before the model forgets it.
+pub fn Talks.finish(mut t: Talks, m: Model) needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } { while t.step(m.past[..m.kept], true)? {} }
+
+/// Gives the model the conversation on disk that `prompt` starts with, if it has more of it than the model.
+pub fn Talks.bring(mut t: Talks, mut m: Model, prompt: [u32]) needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
+    let known = m.knows(prompt)
+    if known < m.kept { t.finish(m)? }
+    let .Some((which, count)) = t.find(prompt, known) else { return }
+    if count > m.context { return }
+    m.expect_talk(count)?
+    if t.load(which, count)? { m.adopt(prompt[..count])? }
+}

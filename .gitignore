@@ -1,0 +1,7 @@
+.blood/
+build/
+*.deadline
+# Of one machine
+models.toml
+models/
+AGENTS.local.md

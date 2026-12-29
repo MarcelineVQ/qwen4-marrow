@@ -1,0 +1,152 @@
+/// `Gpu` with an NVIDIA card, through the CUDA driver.
+namespace qwen4
+
+@target(os: "linux")
+pub shareable extern service CudaSys {
+    fn init(flags: u32) -> i32 = "cuInit";
+    fn device(mut out: i32, n: i32) -> i32 = "cuDeviceGet";
+    fn retain(mut out: u64, device: i32) -> i32 = "cuDevicePrimaryCtxRetain";
+    /// Gives back all memory on the card, and everything else that was opened there.
+    fn release(device: i32) -> i32 = "cuDevicePrimaryCtxRelease_v2";
+    fn set_context(context: u64) -> i32 = "cuCtxSetCurrent";
+    fn finish() -> i32 = "cuCtxSynchronize";
+    fn info(mut free: u64, mut all: u64) -> i32 = "cuMemGetInfo_v2";
+    fn reserve(mut out: u64, bytes: u64) -> i32 = "cuMemAlloc_v2";
+    fn reserve_here(mut out: u64, bytes: u64) -> i32 = "cuMemAllocHost_v2";
+    fn fill(at: u64, v: u8, bytes: u64) -> i32 = "cuMemsetD8_v2";
+    fn copy_there(to: u64, from: u64, bytes: u64) -> i32 = "cuMemcpyDtoD_v2";
+    fn load(mut out: u64, @ptr image: [u8]) -> i32 = "cuModuleLoadData";
+    fn find(mut out: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction";
+    fn write(to: u64, @ptr d: [u8], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    fn write_u32(to: u64, @ptr d: [u32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    fn write_u64(to: u64, @ptr d: [u64], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    /// A lane of its own for copies: 1 means that it doesn't wait for lane 0, where the programs run.
+    fn lane(mut out: u64, flags: u32) -> i32 = "cuStreamCreate";
+    fn write_in(to: u64, @ptr d: [u8], bytes: u64, lane: u64) -> i32 = "cuMemcpyHtoDAsync_v2";
+    fn mark(mut out: u64, flags: u32) -> i32 = "cuEventCreate";
+    /// Puts the mark behind all that is in the lane now.
+    fn put_mark(mark: u64, lane: u64) -> i32 = "cuEventRecord";
+    /// What comes into the lane from now on waits for the mark where it is now; nothing here waits.
+    fn wait_mark(lane: u64, mark: u64, flags: u32) -> i32 = "cuStreamWaitEvent";
+    fn read(@ptr mut d: [u8], from: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn read_f32(@ptr mut d: [f32], from: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn read_u32(@ptr mut d: [u32], from: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn launch(program: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32 = "cuLaunchKernel";
+    /// Whether all programs are done: 0, or 600 if they are not.
+    fn busy(stream: u64) -> i32 = "cuStreamQuery";
+    fn copy_back(@ptr mut d: [u64], from: u64, bytes: u64) -> u64 = "memcpy";
+    /// To memory of this computer that the driver gave.
+    fn copy(to: u64, @ptr d: [u64], bytes: u64) -> u64 = "memcpy";
+}
+
+pub struct Card { programs: Map<str, u64>, args: u64, lane: u64, mark: u64 }
+
+fn check(what: str, code: i32) fails { GpuError } { if code != 0 { fail GpuError { why: "$what: CUDA error $code" } } }
+
+/// The first card, with the programs of a compiled `cuda/kernels.cu`.
+pub fn Card.open(image: [u8], names: [str]) -> Card needs { CudaSys, std.mem.Arena } fails { GpuError } {
+    check("starting", CudaSys.init(0))?
+    let device: i32 = 0
+    check("finding a card", CudaSys.device(mut device, 0))?
+    let context: u64 = 0
+    check("opening the card", CudaSys.retain(mut context, device))?
+    check("using the card", CudaSys.set_context(context))?
+    let module: u64 = 0
+    check("loading the programs", CudaSys.load(mut module, image))?
+    let programs = Map.new<str, u64>()
+    for name in names {
+        let f: u64 = 0
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail GpuError { why: "bad name" } }
+        check("finding the program $name", CudaSys.find(mut f, module, c))?
+        programs.insert(name.clone(), f)
+    }
+    // What a program takes lies here, and after it the address of that, which is what the driver wants.
+    let args: u64 = 0
+    check("reserving memory", CudaSys.reserve_here(mut args, 136))?
+    let _ = CudaSys.copy(args + 128, [args], 8)
+    let lane: u64 = 0
+    check("opening a lane", CudaSys.lane(mut lane, 1))?
+    let mark: u64 = 0
+    check("making a mark", CudaSys.mark(mut mark, 2))?
+    Card { programs: move programs, args, lane, mark }
+}
+
+/// Starts a program in a lane.
+fn Card.start(c: Card, name: str, groups: (u64, u64), threads: u64, args: [u64], lane: u64) needs { CudaSys } fails { GpuError } {
+    if args.len() > 16 { fail GpuError { why: "$name takes too much" } }
+    let .Some(f) = c.programs.lookup(name) else { fail GpuError { why: "there is no program $name" } }
+    // The driver copies what a program takes before it returns.
+    let _ = CudaSys.copy(c.args, args, args.len() * 8)
+    check("starting $name", CudaSys.launch(f, groups.0.to_u32(), groups.1.to_u32(), 1, threads.to_u32(), 1, 1, 0, lane, c.args + 128, 0))?
+}
+
+/// Lets the programs of lane 0 that are started from now on wait for what is in the lane for copies.
+fn Card.before(c: Card) needs { CudaSys } fails { GpuError } {
+    check("marking", CudaSys.put_mark(c.mark, c.lane))?
+    check("waiting", CudaSys.wait_mark(0, c.mark, 0))?
+}
+
+/// Gives back all that a program holds on the first card. Whatever used the card is of no use after this.
+pub fn Card.leave() needs { CudaSys } { let _ = CudaSys.release(0) }
+
+pub layer Cuda(c: Card): Gpu needs { CudaSys } {
+    fn free() -> u64 fails { GpuError } {
+        let (free, all): (u64, u64) = (0, 0)
+        check("asking for the free memory", CudaSys.info(mut free, mut all))?
+        free
+    }
+    fn reserve(bytes: u64) -> u64 fails { GpuError } {
+        let at: u64 = 0
+        check("reserving $bytes bytes on the card", CudaSys.reserve(mut at, bytes))?
+        check("clearing", CudaSys.fill(at, 0, bytes))?
+        at
+    }
+    fn reserve_here(bytes: u64) -> u64 fails { GpuError } {
+        let at: u64 = 0
+        check("reserving memory", CudaSys.reserve_here(mut at, bytes))?
+        at
+    }
+    fn await(mut d: [u64], at: u64, stamp: u64) -> () fails { GpuError } {
+        loop {
+            // Asked first: when all programs are done, what they wrote is there.
+            let busy = CudaSys.busy(0)
+            if busy != 600 { check("running", busy)? }
+            let bytes = d.len() * 8
+            let _ = CudaSys.copy_back(mut d, at, bytes)
+            let there = true
+            for v in d { if v >> 32 != stamp { there = false } }
+            if there { return }
+            if busy == 0 { fail GpuError { why: "a program did not say what it found" } }
+        }
+    }
+    fn clear(at: u64, bytes: u64) -> () fails { GpuError } { check("clearing", CudaSys.fill(at, 0, bytes))? }
+    fn copy(to: u64, from: u64, bytes: u64) -> () fails { GpuError } { check("copying", CudaSys.copy_there(to, from, bytes))? }
+    fn write(at: u64, d: [u8]) -> () fails { GpuError } { check("writing", CudaSys.write(at, d, d.len()))? }
+    fn write_beside(at: u64, d: [u8]) -> () fails { GpuError } {
+        check("writing", CudaSys.write_in(at, d, d.len(), c.lane))?
+        // What is written has been read when that returns, though it may not be on the card yet.
+        c.before()?
+    }
+    fn write_u32(at: u64, d: [u32]) -> () fails { GpuError } { check("writing", CudaSys.write_u32(at, d, d.len() * 4))? }
+    fn write_u64(at: u64, d: [u64]) -> () fails { GpuError } { check("writing", CudaSys.write_u64(at, d, d.len() * 8))? }
+    fn read(mut d: [u8], at: u64) -> () fails { GpuError } {
+        let bytes = d.len()
+        check("running", CudaSys.finish())?
+        check("reading", CudaSys.read(mut d, at, bytes))?
+    }
+    fn read_f32(mut d: [f32], at: u64) -> () fails { GpuError } {
+        let bytes = d.len() * 4
+        check("running", CudaSys.finish())?
+        check("reading", CudaSys.read_f32(mut d, at, bytes))?
+    }
+    fn read_u32(mut d: [u32], at: u64) -> () fails { GpuError } {
+        let bytes = d.len() * 4
+        check("running", CudaSys.finish())?
+        check("reading", CudaSys.read_u32(mut d, at, bytes))?
+    }
+    fn run(name: str, groups: (u64, u64), threads: u64, args: [u64]) -> () fails { GpuError } { c.start(name, groups, threads, args, 0)? }
+    fn run_beside(name: str, groups: (u64, u64), threads: u64, args: [u64]) -> () fails { GpuError } {
+        c.start(name, groups, threads, args, c.lane)?
+        c.before()?
+    }
+}

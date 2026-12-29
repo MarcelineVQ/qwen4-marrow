@@ -1,0 +1,153 @@
+/// Opens a model without reading it: the system fetches the parts that are used, and may drop them again.
+///
+/// A model in several files looks like one. A small file with a new header is mapped first, as long as all of them together, and the
+/// vectors of every file are mapped over the rest of it.
+namespace qwen4
+
+pub shareable extern service Advice { fn give(fd: i32, from: i64, size: i64, advice: i32) -> i32 = "posix_fadvise"; }
+
+/// What the system keeps of files in memory.
+pub service Pages {
+    /// Drops what there is of a file.
+    fn forget(fd: i32);
+}
+pub layer SystemPages: Pages needs { Advice } {
+    // POSIX_FADV_DONTNEED
+    fn forget(fd: i32) { let _ = Advice.give(fd, 0, 0, 4) }
+}
+
+@target(os: "linux")
+pub shareable extern service Maps {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn grow(fd: i32, size: i64) -> i32 = "ftruncate";
+    /// Maps a file over memory that is already mapped.
+    fn over(@ptr at: [u8], size: u64, prot: i32, flags: i32, fd: i32, from: i64) -> u64 = "mmap";
+    fn advise(@ptr at: [u8], size: u64, advice: i32) -> i32 = "madvise";
+    fn poll(@ptr mut what: [u64], count: u64, wait: i32) -> i32 = "poll";
+}
+
+pub struct JoinError { pub why: str }
+
+const PAGE: u64 = 4096
+const READ_WRITE: i32 = 2
+const PROT_READ: i32 = 1
+/// `MAP_PRIVATE | MAP_FIXED`
+const PRIVATE_FIXED: i32 = 18
+
+const WILL_NEED: i32 = 3
+
+/// Has the system start to read a part of a mapped model, so that several parts are read at the same time.
+pub fn read_soon(file: [u8], from: u64, size: u64) needs { Maps } {
+    let start = from / PAGE * PAGE
+    // It is only a hint: without it, the part is read when it is used.
+    let _ = Maps.advise(file[start..from + size], from + size - start, WILL_NEED)
+}
+
+/// Whether there is something to read on the standard input, or it has ended.
+pub fn typed() -> bool needs { Maps } { ready(0, 1, 0) }
+
+/// Whether one of `events` happens to an open file within `wait` milliseconds, or an error. 1 is `POLLIN`, 0x2000 is `POLLRDHUP`.
+pub fn ready(fd: i32, events: u64, wait: i32) -> bool needs { Maps } {
+    let what: [u64; 1] = [fd.to_u64() | events << 32]
+    Maps.poll(mut what, 1, wait) != 0
+}
+
+/// The paths of all files of a model, from that of the first: `x-00001-of-00002.gguf`.
+pub fn parts(path: str) -> Vec<str> {
+    let end = "-of-00000.gguf".len()
+    if path.len() < end + 6 { return [path.clone()] }
+    let at = path.len() - end
+    let tail = path[at..].clone()
+    if !path[..at].ends_with("-00001") || !tail.starts_with("-of-") || !tail.ends_with(".gguf") { return [path.clone()] }
+    let count = std.num.parse_u64(tail[4..9]) ?? 1
+    let out: Vec<str> = []
+    for i in 1..=count {
+        let digits = "$i"
+        let zeros = "00000"
+        out.push("${path[..at - 5]}${zeros[..5 - digits.len()]}$digits$tail")
+    }
+    out
+}
+
+/// Where the vectors of one file go.
+@derive(Copy)
+pub struct Place { pub from: u64, pub to: u64, pub size: u64 }
+
+/// The header of one file for several, where each file's vectors go, and the size of it all.
+pub struct Plan { pub header: std.bytes.Bytes, pub places: Vec<Place>, pub size: u64 }
+
+fn up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// Plans that file from the starts of the files and their sizes. Settings come from the first one.
+pub fn plan(files: [std.ReadMap]) -> Plan fails { JoinError } {
+    let infos: Vec<gguf.Info> = []
+    let count: u64 = 0
+    let table: u64 = 0
+    for i in 0..files.len() {
+        let info = gguf.inspect(files[i].view_of(), files[i].len())
+        if !info.is_ok() { fail JoinError { why: "part ${i + 1} of the model is not a whole GGUF file" } }
+        count += info.tensor_count
+        table += info.header_end - info.tensor_table_offset
+        infos.push(info)
+    }
+    let first = infos[0]
+    let data = up(first.tensor_table_offset + table, first.alignment)
+    let places: Vec<Place> = []
+    let next = up(data, PAGE)
+    for i in 0..files.len() {
+        // A mapping starts on a page in the file as well, so it starts a little before the vectors.
+        let (from, size) = (infos[i].data_offset / PAGE * PAGE, files[i].len())
+        if infos[i].alignment != first.alignment { fail JoinError { why: "the parts of the model are aligned differently" } }
+        places.push(Place { from, to: next, size: size - from })
+        next = up(next + size - from, PAGE)
+    }
+    let out = std.bytes.Bytes.with_capacity(data)
+    out.push_bytes(files[0].view_of()[..8])
+    out.push_u64_le(count)
+    out.push_bytes(files[0].view_of()[16..first.tensor_table_offset])
+    for i in 0..files.len() {
+        push_table(mut out, files[i].view_of(), infos[i], places[i].to + (infos[i].data_offset - places[i].from) - data)
+    }
+    Plan { header: move out, places: move places, size: next }
+}
+
+/// Copies a file's list of tensors, each `moved` bytes further on.
+fn push_table(mut out: std.bytes.Bytes, f: [u8], info: gguf.Info, moved: u64) {
+    let at = info.tensor_table_offset
+    let all = gguf.TensorIter.new(info)
+    while all.next(f) is .Some(t) {
+        // Its last field is where its vectors are.
+        let last = t.name.offset + t.name.len + 8 + t.n_dims.to_u64() * 8
+        out.push_bytes(f[at..last])
+        out.push_u64_le(t.offset + moved)
+        at = last + 8
+    }
+}
+
+/// Maps the model at `path`, and the other files of it if there are any. `scratch` is where the new header is written; it is deleted at once.
+pub fn open(path: str, scratch: str) -> std.ReadMap needs { Maps, std.sys.Fs, std.mem.Arena } fails { std.sys.IoError, std.os.Errno, JoinError, std.Malformed } {
+    let paths = parts(path)
+    if paths.len() == 1 { return std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    defer { maps.drain_with() { move m => let _ = try m.close() } }
+    for p in paths { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p))?) }
+    let plan = plan(maps.view_linear())?
+    std.sys.Fs.write(scratch, plan.header.view_of().to_vec())?
+    defer { let _ = try std.sys.Fs.remove(scratch) }
+    let fd = Maps.open(std.ffi.CStr.from_str(scratch)?, READ_WRITE)
+    if fd < 0 { fail JoinError { why: "cannot open $scratch" } }
+    let grown = Maps.grow(fd, plan.size.to_i64())
+    let _ = Maps.close(fd)
+    if grown != 0 { fail JoinError { why: "cannot make $scratch long enough" } }
+    let whole = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(scratch))?
+    errdefer { let _ = try whole.close() }
+    for i in 0..paths.len() {
+        let (at, fd) = (plan.places[i], Maps.open(std.ffi.CStr.from_str(paths[i])?, 0))
+        if fd < 0 { fail JoinError { why: "cannot open ${paths[i]}" } }
+        let got = Maps.over(whole.view_of()[at.to..at.to + at.size], at.size, PROT_READ, PRIVATE_FIXED, fd, at.from.to_i64())
+        let _ = Maps.close(fd)
+        if got == std.u64.MAX { fail JoinError { why: "cannot map ${paths[i]}" } }
+    }
+    whole
+}

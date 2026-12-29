@@ -1,0 +1,10 @@
+Package {
+    name: "qwen4-marrow"
+    entry: "qwen4.main"
+    ffi: Ffi {
+        symbols: ["open", "close", "ftruncate", "mmap", "madvise", "posix_fadvise", "poll", "memcpy", "cu*"]
+        linux: Link { libs: ["cuda"] }
+    }
+    deps: [Dep { name: "gguf", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "toml", source: .Blood }],
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

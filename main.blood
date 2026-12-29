@@ -1,0 +1,209 @@
+/// Our inference engine for Qwen4-35B-A3B.
+namespace qwen4
+
+const USAGE: str = "usage: qwen4-marrow MODEL.gguf PROGRAMS.fatbin [--no-think] [--temperature T] [--top-k K] [--top-p P] [--presence-penalty X] [--seed N]\n       qwen4-marrow --serve MODELS.toml PROGRAMS.fatbin PORT IDLE_SECONDS [FOLDER_FOR_CONVERSATIONS]\n       qwen4-marrow MODEL.gguf PROGRAMS.fatbin --replay FOLDER [words|speed [FIRST LAST]]\n       qwen4-marrow MODEL.gguf --tensors\n       qwen4-marrow MODEL.gguf --tokens < TEXT\n       qwen4-marrow MODEL.gguf PROGRAMS.fatbin TOKEN,TOKEN,... COUNT [TRACE [BLOCKS BATCH]]\n\nCOUNT with a + also prints the 5 best tokens and the logarithms of their chances, and with a - the model makes no guesses.\n--temperature 0 always takes the best token; K is 1 to 1000. Without them, the model's own settings count."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.mem.Arena, std.tasks.PoolTasks, Maps, Advice, SystemPages, CudaSys } {
+        try {
+            let args = std.os.args()
+            if (args.len() == 5 || args.len() == 6) && args[0] == "--serve" {
+                let port = std.num.parse_u64(args[3])?
+                if port == 0 || port > 65535 { fail std.Overflow {} }
+                must_exist(args[1], "list of models")?
+                must_exist(args[2], "file with the programs for the card")?
+                serve(args[1], args[2], port.to_u16(), std.num.parse_u64(args[4])?, if args.len() == 6 { args[5] } else { "" })?
+                return 0
+            }
+            let again = args.len() >= 4 && args[2] == "--replay" && (args.len() == 4 || ((args.len() == 5 || args.len() == 7) && (args[4] == "words" || args[4] == "speed" || args[4] == "real")))
+            let chatting = args.len() == 2 || (args.len() > 2 && args[2].starts_with("--"))
+            if args.len() < 2 || (!again && !chatting && (args.len() < 4 || args.len() == 6 || args.len() > 7)) {
+                std.sys.Stdio.eprintln(USAGE)
+                return if args.len() == 1 && args[0] == "--help" { 0 } else { 2 }
+            }
+            must_exist(args[0], "model")?
+            if args[1] != "--tensors" && args[1] != "--tokens" { must_exist(args[1], "file with the programs for the card")? }
+            let map = open(args[0], "${std.sys.temp_dir()}/qwen4-header-${std.sys.Clock.now()}")?
+            defer { let _ = try map.close() }
+            let file = map.view_of()
+            let info = gguf.inspect(file, file.len())
+            if !info.is_ok() { fail JoinError { why: "${args[0]} is not a GGUF model" } }
+            if args[1] == "--tensors" { tensors(file, info)? } else if args[1] == "--tokens" { tokens(file)? } else {
+                let (taste, think, i) = (Taste.of(file, std.sys.Clock.now()), true, 2u64)
+                while chatting && !again && i < args.len() {
+                    if args[i] == "--no-think" { think = false } else {
+                        if i + 1 == args.len() || !taste.set(args[i], args[i + 1]) {
+                            std.sys.Stdio.eprintln(USAGE)
+                            return 2
+                        }
+                        i += 1
+                    }
+                    i += 1
+                }
+                let card = Card.open(std.sys.Fs.read(args[1])?, programs())?
+                provide { Cuda(card) } { if again {
+                    let (first, last) = if args.len() == 7 { (std.num.parse_u64(args[5])?, std.num.parse_u64(args[6])?) } else { (1u64, std.u64.MAX) }
+                    replay(file, info, bits_of(args[1]), args[3], first, last, args.len() > 4 && args[4] == "words", args.len() > 4 && args[4] == "real")?
+                } else if chatting { chat(file, info, bits_of(args[1]), think, taste)? } else { generate(file, info, bits_of(args[1]), args[2], std.num.parse_u64(args[3].replace("+", "").replace("-", ""))?, args[3].contains("+"), !args[3].contains("-"), if args.len() > 4 && args[4] != "-" { args[4] } else { "" }, if args.len() == 7 { (std.num.parse_u64(args[5])?, std.num.parse_u64(args[6])?) } else { (0, 0) })? } }
+            }
+            0
+        } catch {
+            JoinError { why } => failed(why),
+            GpuError { why } => failed(why),
+            ModelError { why } => failed(why),
+            std.sys.IoError { .. } => failed("could not read or write a file"),
+            std.os.Errno { .. } => failed("could not map the model"),
+            std.Malformed { .. } => failed("a number is not valid"),
+            std.Overflow => failed("a number is too large"),
+        }
+    }
+}
+
+fn must_exist(path: str, what: str) needs { std.sys.Fs } fails { ModelError, std.sys.IoError } {
+    // ponytail: only the second part is told from the first; models here have two
+    if path.contains("-00002-of-") { fail ModelError { why: "$path is the second part of the model; give the first, ${path.replace("-00002-of-", "-00001-of-")}" } }
+    for p in parts(path) { if !std.sys.Fs.exists(p)? { fail ModelError { why: "there is no $what at $p" } } }
+}
+
+fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qwen4-marrow: $why")
+    1
+}
+
+/// Lists each tensor with a sum over its first and last bytes, for checks against other readers.
+fn tensors(file: [u8], info: gguf.Info) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = gguf.TensorIter.new(info)
+    while all.next(file) is .Some(t) {
+        let (at, part) = (info.data_offset + t.offset, std.num.min(t.byte_len, 4096))
+        let sum: u64 = 0
+        for b in file[at..at + part] { sum = (sum * 31 + b.to_u64()) % 1000000007 }
+        for b in file[at + t.byte_len - part..at + t.byte_len] { sum = (sum * 31 + b.to_u64()) % 1000000007 }
+        std.sys.Stdio.write_out("${t.name.to_str(file) ?? ""} ${t.byte_len} $sum\n")?
+    }
+}
+
+/// The tokens of what is on the input, after a check that they give back the same text.
+fn tokens(file: [u8]) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ModelError } {
+    let start = std.sys.Clock.now()
+    let t = Tokenizer.load(file)?
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let from = std.sys.Clock.now()
+    let ids = t.encode(file, text)
+    std.sys.Stdio.eprintln("word list in ${(from - start) / 1000000} ms, ${ids.len()} tokens in ${(std.sys.Clock.now() - from) / 1000000} ms")
+    let (back, line) = (std.bytes.Bytes.new(), "")
+    for i in ids {
+        t.decode(file, i, mut back)
+        line.push(if line.is_empty() { "$i" } else { ",$i" })
+    }
+    if back.to_str()? != text { fail ModelError { why: "the tokens do not give back the text" } }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+fn line_end(text: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < text.len() && text[i] != 10 { i += 1 }
+    i
+}
+
+/// Reads questions, one on a line, and writes answers.
+fn chat(file: [u8], info: gguf.Info, bits: u64, think: bool, taste: Taste) needs { Gpu, Maps, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { ModelError, GpuError, std.sys.IoError, std.Malformed } {
+    let t = Tokenizer.load(file)?
+    let m = Model.load(file, info, bits)?
+    let folder = "${std.sys.Env.var("HOME") ?? "."}/.cache/qwen4-marrow"
+    let before: Vec<u8> = try { std.sys.Fs.read("$folder/experts")? } catch { std.sys.IoError { .. } => [] }
+    m.remember(before)
+    let person = std.sys.Stdio.is_tty(0)
+    let next = t.encode(file, "<|im_start|>system\nReasoning effort is set to ${if think { "high" } else { "off" }}.<|im_end|>\n")
+    let (ends, opened) = (t.encode(file, "<|im_end|><|endoftext|>"), t.encode(file, if think { "<think>" } else { "<think></think>" }))
+    let thought = t.encode(file, "</think>")[0]
+    let (input, dice) = (std.bytes.Bytes.new(), std.rand.seeded(taste.seed))
+    std.sys.Stdio.eprintln("[temperature ${taste.temperature}, top-k ${taste.top_k}, top-p ${taste.top_p}, seed ${taste.seed}]")
+    loop {
+        if person { std.sys.Stdio.write_out("\n> ")? }
+        // A line may come in several parts, and several lines at once.
+        while line_end(input) == input.len() {
+            // Until something is typed, the experts that are used most are brought to the card.
+            while !typed() && m.warm(file)? {}
+            if std.sys.Stdio.read_in(mut input)? == 0 { break }
+        }
+        let end = line_end(input)
+        if input.is_empty() { return }
+        let question = std.text.from_utf8_slice(input.view_of()[..end])?
+        let rest = input.view_of()[std.num.min(end + 1, input.len())..].to_vec()
+        input.clear()
+        input.push_bytes(rest)
+        if question.trim().is_empty() { continue }
+        // Control tokens in a question are only text.
+        for i in t.encode(file, "<|im_start|>") { next.push(i) }
+        t.plain("user\n$question", mut next)
+        for i in t.encode(file, "<|im_end|>\n<|im_start|>assistant\n") { next.push(i) }
+        for i in opened { next.push(i) }
+        let (start, read) = (std.sys.Clock.now(), next.len())
+        let scores = m.read(file, next)?
+        let (from, count) = (std.sys.Clock.now(), 0u64)
+        if think { std.sys.Stdio.write_out("<think>")? }
+        let (text, used) = (std.bytes.Bytes.new(), Set.new<u32>())
+        loop {
+            taste.hold_back(mut scores, used)
+            let token = taste.choose(scores, dice.range_f64(0.0, 1.0)).to_u32()
+            next = [token]
+            if token == ends[0] || token == ends[1] { break }
+            let _ = used.insert(token)
+            text.clear()
+            t.decode(file, token, mut text)
+            std.sys.Stdio.write_out(text.view_of())?
+            if token == thought { std.sys.Stdio.write_out("\n\n")? }
+            scores = m.next(file, token)?
+            count += 1
+        }
+        next = t.encode(file, "<|im_end|>\n")
+        std.sys.Stdio.write_out("\n")?
+        // Only a help for the next start, so a chat goes on without it.
+        let _ = try {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write("$folder/experts", m.habits())?
+        }
+        let took = std.sys.Clock.now() - from
+        std.sys.Stdio.eprintln("[read $read tokens in ${(from - start) / 1000000} ms, wrote $count at ${count * 1000000000 / std.num.max(took, 1)} a second, ${m.past.len()} of ${m.context} used]")
+    }
+}
+
+/// Always takes the best token.
+fn generate(file: [u8], info: gguf.Info, bits: u64, prompt: str, count: u64, five: bool, guess: bool, trace: str, small: (u64, u64)) needs { Gpu, Maps, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { ModelError, GpuError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let tokens: Vec<u32> = []
+    for t in prompt.split(",") { tokens.push(std.num.parse_u64(t.trim())?.to_u32()) }
+    let start = std.sys.Clock.now()
+    let m = Model.load(file, info, bits)?
+    std.sys.Stdio.eprintln("loaded in ${(std.sys.Clock.now() - start) / 1000000} ms, room for ${m.cache.holds.len()} of 10240 experts and ${m.context} tokens")
+    let from = std.sys.Clock.now()
+    if small.0 > 0 && small.1 > 0 {
+        m.blocks = std.num.min(small.0, m.blocks)
+        m.batch = std.num.min(small.1, m.batch)
+    }
+    m.tracing = !trace.is_empty()
+    let scores = m.read(file, tokens)?
+    if m.trace.len() > 0 {
+        let out = std.bytes.Bytes.with_capacity(m.trace.len() * 4)
+        for v in m.trace { out.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write(trace, std.bytes.Bytes.into_vec(move out))?
+        m.tracing = false
+    }
+    std.sys.Stdio.eprintln("read ${tokens.len()} tokens in ${(std.sys.Clock.now() - from) / 1000000} ms")
+    from = std.sys.Clock.now()
+    for i in 0..count {
+        let next = best(scores)
+        let line = ""
+        if five {
+            let (top, sum) = (scores[next], 0.0f64)
+            for s in scores { sum += std.f64.exp((s - top).to_f64()) }
+            for _ in 0..5u64 {
+                let b = best(scores)
+                line.push(" $b:${(scores[b] - top).to_f64() - std.f64.ln(sum)}")
+                scores[b] = -1.0e30f32
+            }
+        }
+        std.sys.Stdio.write_out("$next$line\n")?
+        if i + 1 < count { scores = if guess { m.next(file, next.to_u32())? } else { m.step(file, [next.to_u32()])? } }
+    }
+    if count > 1 { std.sys.Stdio.eprintln("wrote ${count - 1} tokens in ${(std.sys.Clock.now() - from) / 1000000} ms; experts: ${m.cache.hits} found, ${m.cache.misses} copied; ${m.right} of ${m.guessed} guesses right") }
+}

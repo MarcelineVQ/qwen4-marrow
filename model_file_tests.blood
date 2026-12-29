@@ -1,0 +1,7 @@
+namespace qwen4
+
+test "the first of several files names the others" {
+    assert parts("m/x-00001-of-00003.gguf") == ["m/x-00001-of-00003.gguf", "m/x-00002-of-00003.gguf", "m/x-00003-of-00003.gguf"]
+    assert parts("x.gguf") == ["x.gguf"]
+    assert parts("x-00002-of-00003.gguf") == ["x-00002-of-00003.gguf"]
+}

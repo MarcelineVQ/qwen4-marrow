@@ -1,0 +1,1564 @@
+/// Qwen4-35B-A3B itself: what is on the card, and the programs that turn tokens into scores for the next one.
+///
+/// Checked against `transformers/models/qwen4_exp` and llama.cpp's `src/models/qwen4exp.cpp`, whose GGUF files have the norms' ones added
+/// and the linear attention's value heads in turns.
+namespace qwen4
+
+pub struct ModelError { pub why: str }
+
+/// Most tokens in one pass, and in a context.
+pub const BATCH: u64 = 1024
+/// So many batches have their streams mixed at once. These matrices are small, and fewer tokens would leave much of the card idle.
+const GATHER: u64 = 2
+/// So many batches meet the experts at once.
+/// The shared expert borrows the room of `USED` experts for a batch, so not more than `USED`.
+const SWEEP: u64 = 4
+/// So many sweeps go through a layer before the next layer starts, so that its experts have to come only once for all of them.
+const LONG: u64 = 8
+pub const CONTEXT: u64 = 196608
+/// Most tokens in one step.
+pub const STEP: u64 = BATCH * SWEEP * LONG
+/// What full attention keeps comes in pieces for so many tokens. They start at the end of the memory of the experts and take more of it as the
+/// conversation grows. `kernels.cu` has the same numbers.
+const PIECE: u64 = 4096
+/// For a token of a layer: its keys take as much as its values, two vectors of 256 numbers. With 8 bits, each vector has a scale in 32 bits.
+fn keys_bytes(bits: u64) -> u64 { if bits == 16 { 512 * 2 } else { 512 + 2 * 4 } }
+/// For a layer: also a key of 128 such numbers for each block of 4 tokens.
+fn piece_layer(bits: u64) -> u64 { PIECE * (2 * keys_bytes(bits) + (if bits == 16 { 64 } else { 32 + 1 })) }
+/// The layer that drafts has full attention too.
+fn piece_all(bits: u64) -> u64 { piece_layer(bits) * (LAYERS / 4 + 1) }
+/// The programs for the card are compiled once for 8 bits and once for 16, and the name of the file says which it is.
+pub fn bits_of(programs_file: str) -> u64 { if programs_file.ends_with("-16.fatbin") { 16 } else { 8 } }
+/// So many tokens at a time look for their best blocks, as each needs room for the scores of all blocks.
+const LOOKING: u64 = 256
+/// Full attention looks at this many blocks of 4 tokens, those that the index finds best, and the 0 to 3 newest tokens.
+const BLOCKS: u64 = 512
+pub const VOCAB: u64 = 248320
+const LAYERS: u64 = 40
+const DIM: u64 = 2048
+const WIDE: u64 = 8192
+const EXPERTS: u64 = 256
+const USED: u64 = 8
+/// How many experts of the layer after the last one, which guesses tokens, are on the card. They are bigger than the others.
+const GUESSERS: u64 = 256
+/// Most guesses at a time, and how sure one must be to be worth the time of checking it.
+const GUESSES: u64 = 3
+const SURE: f32 = 0.4f32
+/// Only words with a number below this are guessed: common ones have low numbers, and comparing all takes as long as a third of a layer.
+const COMMON: u64 = 65536
+/// So many tokens must be the same as earlier in the conversation before what followed them there is taken as the guess.
+const SAME: u64 = 8
+/// The most bytes that a row of the word table may take.
+const WORD: u64 = 2 * DIM
+/// What it costs to make a guess and to check one, in passes for a single token, which is what a right one saves.
+/// ponytail: measured on the RTX 3060; measure them while running if there is another card
+const GUESS_COST: f32 = 0.15f32
+const CHECK_COST: f32 = 0.1f32
+/// So many tokens go without guesses when they didn't pay.
+const PAUSE: u64 = 8
+const HIDDEN: u64 = 512
+/// Up to so many tokens at once have programs that work like the one for a single token. `kernels.cu` has the same number.
+const FEW: u64 = 8
+/// Memory of the card that is left for others.
+const SPARE: u64 = 500000000
+/// The layer that reads the n-gram table.
+const RECALLS: u64 = 1
+
+/// A matrix on the card. `kind` is GGUF's number for its format.
+@derive(Copy)
+struct Matrix { at: u64, kind: u32, cols: u64, rows: u64 }
+
+/// The weights of all experts of a layer for one of their matrices, in the file.
+@derive(Copy)
+struct Shelf { from: u64, each: u64, kind: u32 }
+
+struct Mixer { norm: Matrix, down: Matrix, up: Matrix }
+
+struct Linear { qkvz: Matrix, ba: Matrix, taps: Matrix, decay: Matrix, bias: Matrix, norm: Matrix, out: Matrix, line: u64, state: u64, raw: u64 }
+
+struct Attention { q: Matrix, k: Matrix, v: Matrix, q_norm: Matrix, k_norm: Matrix, out: Matrix, index: Index }
+
+struct Index { q: Matrix, k: Matrix, q_norm: Matrix, k_norm: Matrix, tail: u64, raw: u64 }
+
+struct Shared { gate: Matrix, up: Matrix, down: Matrix, open: Matrix, router: Matrix }
+
+struct Layer { mixers: Vec<Mixer>, linear: Option<Linear>, attention: Option<Attention>, shared: Shared, shelves: Vec<Shelf> }
+
+struct Recall { key: Matrix, value: Matrix, taps: Matrix, key_norm: Matrix, query_norm: Matrix, result_norm: Matrix, line: u64, raw: u64, table: Shelf, factors: Vec<u64>, sizes: Vec<u64>, offsets: Vec<u64>, end: u64 }
+
+/// What guesses the next tokens, with the layer after the last one: from the streams of a token and the token that came after it.
+struct Drafter { token_norm: Matrix, stream_norm: Matrix, join: Matrix, head: Mixer }
+
+/// Where intermediate results go.
+@derive(Copy)
+struct Desk {
+    ids: u64, words: u64, streams: u64, level: u64, both: u64, short: u64, sums: u64, inputs: u64, shares: u64, gates: u64, x: u64, y: u64, qkvz: u64, ba: u64, core: u64, k: u64, v: u64,
+    scores: u64, chosen: u64, weights: u64, matrices: u64, jobs: u64, gate: u64, up: u64, made: u64, open: u64, shared: u64, rows: u64, read: u64,
+    key: u64, query: u64, value: u64, let_in: u64, level_in: u64, picked: u64, fit: u64, logits: u64, best: u64, digits: u64,
+    /// Whether to keep what `undo` needs.
+    saving: bool,
+}
+
+/// Experts on the card. The one that was not used for longest makes room. `counts` has how often each expert was used, `next` the ones that
+/// are worth having before anyone asks for them, best last, and `full` how many places are taken.
+/// Places of `small` and of `slot` bytes take turns, the first for experts of the layers in `layers_small`, so that any part of the places has as many
+/// of both. If the two are the same, any expert can go anywhere. `full` has a count for each size.
+/// The first `room` places are for experts, the conversation has the rest. `open` is smaller while a long text borrows some of them.
+struct Cache {
+    /// `bits` is how the conversation keeps its numbers. `table` is where the card finds the address of each expert. `stage` is where one waits, in the order of the file, to be arranged into its place.
+    at: u64, stage: u64, table: u64, slot: u64, small: u64, layers_small: Vec<bool>, end: u64, where: Vec<u32>, holds: Vec<u32>, used: Vec<u64>, bits: u64, now: u64, counts: Vec<u32>, next: Vec<u32>, full: [u64; 2], open: u64, room: u64, writing: bool, passed: u64, pub hits: u64, pub misses: u64,
+}
+
+/// The best words for being next. No other word has a higher score than `least`.
+pub struct Few { pub words: Vec<u32>, pub scores: Vec<f32>, pub least: f32 }
+
+/// What `best_words` sends for a token: in each of `PARTS` parts of the list of words a score and a number for the best ones.
+const PARTS: u64 = 8
+const TOPS: u64 = PARTS * 64 * 2
+
+pub struct Model {
+    layers: Vec<Layer>, embed: Shelf, output: Matrix, head: Mixer, recall: Recall, desk: Desk, pub cache: Cache,
+    /// Tokens so far, and all of them.
+    pub past: Vec<u32>,
+    /// If `tracing`, the streams after both halves of every layer are kept here, for `check/reference.py`.
+    pub tracing: bool, pub trace: Vec<f32>,
+    /// How many blocks full attention looks at, and most tokens in one pass. Tests make them smaller.
+    pub blocks: u64, pub batch: u64,
+    /// A copy on the card of what is remembered after the first `kept` tokens, to go back there.
+    copy: u64, pub kept: u64,
+    /// Where programs tell what they found, and the stamp that they put on it, a new one each time.
+    heard: u64, stamp: u64,
+    /// What `best_words` found for the tokens of this round, and which of them the last scores are for.
+    tops: Vec<f32>, row: u64,
+    /// Where the card keeps the list of the experts that a few tokens chose, for `own`, and a count behind it.
+    listed: u64,
+    drafter: Option<Drafter>, guessers: Cache,
+    /// The streams of the last token, and a copy of what was remembered before the tokens in `asked`.
+    last: u64, back: u64,
+    /// A token and the guesses after it that were read together, the scores after each, and how many of them were really chosen.
+    asked: Vec<u32>, agreed: u64,
+    /// How many guesses were checked, and how many of them were right.
+    pub guessed: u64, pub right: u64,
+    /// What guessing saved lately for each round, in passes, and how many tokens still go without.
+    gain: f32, pause: u64,
+    /// Tokens that fit, `CONTEXT` if the card has the memory.
+    pub context: u64,
+    /// The tokens of the step after the next one, if that is known. Their rows of the n-gram table are then read while the card is busy with
+    /// the next one: `ahead`, for the last tokens of `ahead_line`.
+    pub coming: Vec<u32>, ahead: Vec<u8>, ahead_line: Vec<u32>,
+}
+
+/// The memories that change with every token, each with its size. The keys and values of attention stay where they are, by the number of the token.
+fn memories(layers: [Layer], recall: Recall, last: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(recall.line, 9 * WIDE * 4), (last, WIDE * 4)]
+    for l in layers {
+        if l.linear is .Some(a) {
+            out.push((a.line, 3 * WIDE * 4))
+            out.push((a.state, 32 * 128 * 128 * 4))
+        }
+        if l.attention is .Some(a) { out.push((a.index.tail, 4 * 128 * 4)) }
+    }
+    out
+}
+
+fn Model.save(m: Model, to: u64) needs { Gpu } fails { GpuError } {
+    let to = to
+    for (at, size) in memories(m.layers, m.recall, m.last) {
+        Gpu.copy(to, at, size)?
+        to += size
+    }
+}
+
+/// Keeps what is remembered now, for `resume`.
+pub fn Model.keep(mut m: Model) needs { Gpu } fails { GpuError } {
+    m.settle()?
+    m.save(m.copy)?
+    m.kept = m.past.len()
+}
+
+/// Makes the model remember only a beginning of `tokens`, as much of it as it can, and returns how many that are. At least one is left to read.
+pub fn Model.resume(mut m: Model, tokens: [u32]) -> u64 needs { Gpu } fails { GpuError } {
+    m.settle()?
+    m.gain = 0.3f32
+    m.pause = 0
+    let known = m.knows(tokens)
+    if known == m.past.len() { return known }
+    let back = known > 0
+    let from = m.copy
+    if !back { m.kept = 0 }
+    for (at, size) in memories(m.layers, m.recall, m.last) {
+        if back && m.kept > 0 { Gpu.copy(at, from, size)? } else { Gpu.clear(at, size)? }
+        from += size
+    }
+    m.past = m.past[..m.kept].to_vec()
+    m.kept
+}
+
+/// How many of `tokens` would not have to be read again: what `resume` returns.
+fn Model.knows(m: Model, tokens: [u32]) -> u64 {
+    let same: u64 = 0
+    while same < m.past.len() && same + 1 < tokens.len() && m.past[same] == tokens[same] { same += 1 }
+    if same == m.past.len() { same } else if m.kept <= same { m.kept } else { 0 }
+}
+
+/// What a conversation on disk needs to know about this model.
+pub fn Model.shape(m: Model) -> Shape {
+    Shape { context: CONTEXT, piece: PIECE, piece_bytes: piece_all(m.cache.bits), state_bytes: m.state_bytes(), end: m.cache.end, copy: m.copy }
+}
+
+/// The bytes of the copy that `keep` makes.
+fn Model.state_bytes(m: Model) -> u64 {
+    let sum: u64 = 0
+    for (_, size) in memories(m.layers, m.recall, m.last) { sum += size }
+    sum
+}
+
+/// Forgets everything.
+pub fn Model.forget(mut m: Model) needs { Gpu } fails { GpuError } { m.expect_talk(0)? }
+
+/// Forgets everything, and makes room for a conversation of `tokens` whose pieces and copy come from elsewhere. `adopt` ends it.
+fn Model.expect_talk(mut m: Model, tokens: u64) needs { Gpu } fails { GpuError } {
+    for (at, size) in memories(m.layers, m.recall, m.last) { Gpu.clear(at, size)? }
+    m.asked.clear()
+    m.agreed = 0
+    m.past = []
+    m.kept = 0
+    m.cache.hold(tokens)?
+}
+fn Model.adopt(mut m: Model, tokens: [u32]) needs { Gpu } fails { GpuError } {
+    let from = m.copy
+    for (at, size) in memories(m.layers, m.recall, m.last) {
+        Gpu.copy(at, from, size)?
+        from += size
+    }
+    m.past = tokens.to_vec()
+    m.kept = tokens.len()
+}
+
+const NOWHERE: u32 = 4294967295
+const KINDS: [u32; 12] = [0, 30, 8, 12, 13, 14, 16, 17, 22, 21, 23, 20]
+
+fn known(kind: u32) -> bool {
+    for k in KINDS { if k == kind { return true } }
+    false
+}
+
+/// Every program that the model uses.
+pub fn programs() -> Vec<str> {
+    let out: Vec<str> = ["digits", "choose_digits", "route", "pour", "level", "low", "low_few", "mix", "add_shares", "conv", "one_long", "delta", "settle", "keep", "attend_many", "pool", "tail", "turn_pairs", "score_few", "score_blocks", "best_blocks", "best_few", "best_words", "choose", "gated", "join", "join_few", "join_shared", "moved", "attend_part", "attend_join", "beside", "surest", "let_in", "recall"]
+    for k in ARRANGED { out.push("arrange_$k") }
+    for k in KINDS { for what in ["mul", "few", "many", "each", "quick", "ahead", "both", "quick_512", "own", "own_512", "widen", "pick"] { out.push("${what}_$k") } }
+    out
+}
+
+fn numbers(file: [u8], key: str) -> Vec<u64> fails { ModelError } {
+    let .Some(a) = gguf.get_array_info(file, key) else { fail ModelError { why: "the model has no $key" } }
+    let wide: u64 = a.elem_type.scalar_size()
+    if wide != 4 && wide != 8 { fail ModelError { why: "$key has numbers of an unknown size" } }
+    let out: Vec<u64> = []
+    for i in 0..a.count {
+        out.push(little(file, a.data_offset + i * wide, wide))
+    }
+    out
+}
+
+fn find(file: [u8], info: gguf.Info, name: str) -> gguf.TensorInfo fails { ModelError } {
+    gguf.find_tensor(file, info, name) ?? fail ModelError { why: "the model has no $name" }
+}
+
+/// Copies a matrix to the card, if it has the shape that it should.
+fn load(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix needs { Gpu } fails { ModelError, GpuError } {
+    let t = find(file, info, name)?
+    if t.dims[0] != cols || t.dims[1] * t.dims[2] * t.dims[3] != rows { fail ModelError { why: "$name has an unexpected shape" } }
+    if !known(t.elem_type) { fail ModelError { why: "$name has format ${t.elem_type}, which has no program yet" } }
+    let at = Gpu.reserve(t.byte_len)?
+    let from = info.data_offset + t.offset
+    Gpu.write(at, file[from..from + t.byte_len])?
+    Matrix { at, kind: t.elem_type, cols, rows }
+}
+
+/// The same, in half the room if it is stored with 32 bits and all its numbers fit 16 without a change.
+fn load_half(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Matrix needs { Gpu } fails { ModelError, GpuError } {
+    let t = find(file, info, name)?
+    if t.elem_type != 0 || t.dims[0] != cols || t.dims[1] * t.dims[2] * t.dims[3] != rows { return load(file, info, name, cols, rows)? }
+    let from = info.data_offset + t.offset
+    let half: Vec<u8> = Vec.with_capacity(t.byte_len / 2)
+    for i in 0..cols * rows {
+        let at = from + i * 4
+        if file[at] != 0 || file[at + 1] != 0 { return load(file, info, name, cols, rows)? }
+        half.push(file[at + 2])
+        half.push(file[at + 3])
+    }
+    let at = Gpu.reserve(half.len())?
+    Gpu.write(at, half)?
+    Matrix { at, kind: 30, cols, rows }
+}
+
+fn load_mixer(file: [u8], info: gguf.Info, norm: str, down: str, up: str, rows: u64) -> Mixer needs { Gpu } fails { ModelError, GpuError } {
+    Mixer { norm: load(file, info, norm, WIDE, 1)?, down: load(file, info, down, WIDE, rows)?, up: load(file, info, up, 256, WIDE)? }
+}
+
+fn shelf(file: [u8], info: gguf.Info, name: str, cols: u64, rows: u64) -> Shelf fails { ModelError } {
+    let t = find(file, info, name)?
+    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != EXPERTS { fail ModelError { why: "$name has an unexpected shape" } }
+    if !known(t.elem_type) { fail ModelError { why: "$name has format ${t.elem_type}, which has no program yet" } }
+    Shelf { from: info.data_offset + t.offset, each: t.byte_len / EXPERTS, kind: t.elem_type }
+}
+
+fn load_layer(file: [u8], info: gguf.Info, l: u64) -> Layer needs { Gpu } fails { ModelError, GpuError } {
+    let b = "blk.$l"
+    let mixers: Vec<Mixer> = []
+    for part in ["attn", "ffn"] { mixers.push(load_mixer(file, info, "$b.hc_${part}_norm.weight", "$b.hc_${part}_down_inject.weight", "$b.hc_${part}_up.weight", 260)?) }
+    let linear: Option<Linear> = .None
+    let attention: Option<Attention> = .None
+    if l % 4 == 3 || l == LAYERS {
+        attention = .Some(Attention {
+            q: load(file, info, "$b.attn_q.weight", DIM, 8192)?, k: load(file, info, "$b.attn_k.weight", DIM, 512)?,
+            v: load(file, info, "$b.attn_v.weight", DIM, 512)?, q_norm: load(file, info, "$b.attn_q_norm.weight", 256, 1)?,
+            k_norm: load(file, info, "$b.attn_k_norm.weight", 256, 1)?, out: load(file, info, "$b.attn_output.weight", 4096, DIM)?,
+            index: Index {
+                q: load(file, info, "$b.indexer.q_proj.weight", DIM, 512)?, k: load(file, info, "$b.indexer.k_proj.weight", DIM, 128)?,
+                q_norm: load(file, info, "$b.indexer.q_norm.weight", 128, 1)?, k_norm: load(file, info, "$b.indexer.k_norm.weight", 128, 1)?,
+                tail: Gpu.reserve(4 * 128 * 4)?, raw: Gpu.reserve(FEW * 128 * 4)?,
+            },
+        })
+    } else {
+        linear = .Some(Linear {
+            qkvz: load(file, info, "$b.attn_qkv_gate.weight", DIM, 12288)?, ba: load(file, info, "$b.ssm_beta_alpha.weight", DIM, 64)?,
+            taps: load(file, info, "$b.ssm_conv1d.weight", 4, WIDE)?, decay: load(file, info, "$b.ssm_a", 32, 1)?,
+            bias: load(file, info, "$b.ssm_dt.bias", 32, 1)?, norm: load(file, info, "$b.ssm_norm.weight", 128, 1)?,
+            out: load(file, info, "$b.ssm_out.weight", 4096, DIM)?, line: Gpu.reserve(3 * WIDE * 4)?, state: Gpu.reserve(32 * 128 * 128 * 4)?,
+            raw: Gpu.reserve(FEW * (12288 + 64) * 4)?,
+        })
+    }
+    Layer {
+        mixers: move mixers, linear: move linear, attention: move attention,
+        shared: Shared {
+            gate: load(file, info, "$b.ffn_gate_shexp.weight", DIM, HIDDEN)?, up: load(file, info, "$b.ffn_up_shexp.weight", DIM, HIDDEN)?,
+            down: load(file, info, "$b.ffn_down_shexp.weight", HIDDEN, DIM)?, open: load(file, info, "$b.ffn_gate_inp_shexp.weight", DIM, 1)?,
+            router: load_half(file, info, "$b.ffn_gate_inp.weight", DIM, EXPERTS)?,
+        },
+        shelves: [
+            shelf(file, info, "$b.ffn_gate_exps.weight", DIM, HIDDEN)?, shelf(file, info, "$b.ffn_up_exps.weight", DIM, HIDDEN)?,
+            shelf(file, info, "$b.ffn_down_exps.weight", HIDDEN, DIM)?,
+        ],
+    }
+}
+
+/// Takes memory from a piece that starts at `at`, one part after the other.
+fn take(mut at: u64, bytes: u64) -> u64 {
+    let here = at
+    at += (bytes + 255) / 256 * 256
+    here
+}
+
+/// Puts a desk for up to `tokens` tokens at `at`, and gives where it ends. The parts for a sweep, a gather and a batch have only as much as those need.
+fn Desk.lay(at: u64, tokens: u64) -> (Desk, u64) {
+    // Programs for many tokens work on 128 at a time.
+    let all = if tokens > FEW { up128(tokens) } else { tokens }
+    // The layer that guesses puts two vectors of a token side by side, for half a batch at a time: `digits` and `query` have room for that.
+    let (one, two, four) = (std.num.min(all, BATCH) * 4, std.num.min(all, GATHER * BATCH) * 4, std.num.min(all, SWEEP * BATCH) * 4)
+    let at = at
+    let desk = Desk {
+        streams: take(mut at, (all + 1) * WIDE * 4) + WIDE * 4, sums: take(mut at, all * DIM * 4), inputs: take(mut at, all * DIM / 32 * DIGITS),
+        ids: take(mut at, all * 4), words: take(mut at, all * WORD), shares: take(mut at, all * 16), chosen: take(mut at, all * USED * 4), weights: take(mut at, all * USED * 4),
+        level: take(mut at, two * WIDE), both: take(mut at, 4 * two * 260), short: take(mut at, two * 256), gates: take(mut at, two * WIDE), digits: take(mut at, std.num.min(2 * all, GATHER * BATCH) * WIDE / 32 * DIGITS),
+        x: take(mut at, four * DIM), y: take(mut at, four * DIM), scores: take(mut at, four * EXPERTS), open: take(mut at, four), shared: take(mut at, four * DIM),
+        qkvz: take(mut at, one * 12288), ba: take(mut at, one * 64), core: take(mut at, one * 8192), k: take(mut at, one * 512), v: take(mut at, one * 512),
+        matrices: take(mut at, 3 * one * USED * 2), jobs: take(mut at, ((USED + 3) * one / 4 * USED + 1) * 4),
+        // The shared expert uses these too: beside the others for a few tokens, and before them for a sweep.
+        gate: take(mut at, std.num.max(2 * one * USED, four) * HIDDEN), up: take(mut at, std.num.max(2 * one * USED, four) * HIDDEN), made: take(mut at, one * USED * DIM),
+        rows: take(mut at, one * 16 * 18), read: take(mut at, one * DIM), key: take(mut at, one * WIDE), query: take(mut at, std.num.min(2 * all, BATCH) * 4 * WIDE), value: take(mut at, one * DIM),
+        let_in: take(mut at, one * WIDE), level_in: take(mut at, one * WIDE), picked: take(mut at, one * BLOCKS), fit: take(mut at, std.num.min(all, LOOKING) * CONTEXT),
+        logits: take(mut at, FEW * VOCAB * 4), best: take(mut at, FEW * TOPS * 4), saving: false,
+    }
+    (desk, at)
+}
+fn up128(x: u64) -> u64 { (x + 127) / 128 * 128 }
+
+/// Room for `slots` experts of `slot` bytes, of `layers` layers.
+fn Cache.new(slots: u64, small: u64, slot: u64, layers_small: Vec<bool>, bits: u64) -> Cache needs { Gpu } fails { GpuError } {
+    let (layers, bytes) = (layers_small.len(), slots / 2 * (small + slot) + slots % 2 * small)
+    let at = Gpu.reserve(std.num.max(bytes, 1))?
+    Cache {
+        at, stage: Gpu.reserve(slot)?, table: Gpu.reserve(layers * EXPERTS * 8)?, slot, small, layers_small: layers_small.clone(), end: at + bytes, where: Vec.filled(layers * EXPERTS, NOWHERE), holds: Vec.filled(slots, NOWHERE),
+        used: Vec.filled(slots, 0u64), bits, now: layers * EXPERTS, counts: Vec.filled(layers * EXPERTS, 0u32), next: [], full: [0, 0], open: slots, room: slots, writing: false, passed: layers, hits: 0, misses: 0,
+    }
+}
+
+/// Where place `s` is on the card.
+fn Cache.spot(c: Cache, s: u64) -> u64 { c.at + s / 2 * (c.small + c.slot) + s % 2 * c.small }
+
+/// How many places there are in `bytes`.
+fn places(small: u64, slot: u64, bytes: u64) -> u64 { bytes / (small + slot) * 2 + (if bytes % (small + slot) >= small { 1 } else { 0 }) }
+
+/// Which places experts of layer `l` can take: every `step`th from `first` on.
+fn Cache.kind(c: Cache, l: u64) -> (u64, u64) { if c.small == c.slot { (0, 1) } else if c.layers_small[l] { (0, 2) } else { (1, 2) } }
+
+/// Whether no place is empty that an expert of layer `l` can take.
+fn Cache.is_full(c: Cache, l: u64) -> bool {
+    let (first, step) = c.kind(l)
+    c.full[first] >= (c.room + step - 1 - first) / step
+}
+
+fn up256(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+/// The number formats whose experts lie on the card in the order in which its programs want them; `Lanes` in `kernels.cu` says how.
+const ARRANGED: [u32; 3] = [16, 17, 22]
+fn is_arranged(kind: u32) -> bool {
+    for k in ARRANGED { if k == kind { return true } }
+    false
+}
+/// The bytes that one expert's matrix takes on the card. In that order, 256 weights of format 16 take 70 bytes instead of 66.
+fn Shelf.room(s: Shelf) -> u64 { up256(if s.kind == 16 { s.each / 66 * 70 } else { s.each }) }
+
+pub fn Model.load(file: [u8], info: gguf.Info, bits: u64) -> Model needs { Gpu } fails { ModelError, GpuError } {
+    if (gguf.get_str(file, "general.architecture") ?? "") != "qwen4exp" { fail ModelError { why: "this is not a Qwen4 model" } }
+    let layers: Vec<Layer> = []
+    let (slot, guesser): (u64, u64) = (0, 0)
+    let sizes_of: Vec<u64> = []
+    let drafts = gguf.find_tensor(file, info, "blk.$LAYERS.nextn.eh_proj.weight").is_some()
+    for l in 0..LAYERS + (if drafts { 1 } else { 0 }) {
+        let layer = load_layer(file, info, l)?
+        let size: u64 = 0
+        for s in layer.shelves { size += s.room() }
+        if l == LAYERS { guesser = size } else {
+            slot = std.num.max(slot, size)
+            sizes_of.push(size)
+        }
+        layers.push(move layer)
+    }
+    let b = "blk.$RECALLS"
+    let table = find(file, info, "per_layer_token_embd.weight")?
+    if table.dims[0] != 128 || table.elem_type != 20 { fail ModelError { why: "the n-gram table has an unexpected shape or format" } }
+    let recall = Recall {
+        key: load(file, info, "$b.ple_key.weight", DIM, WIDE)?, value: load(file, info, "$b.ple_value.weight", DIM, DIM)?,
+        taps: load(file, info, "$b.ple_conv1d.weight", 4, WIDE)?, key_norm: load(file, info, "$b.ple_norm_key.weight", WIDE, 1)?,
+        query_norm: load(file, info, "$b.ple_norm_query.weight", WIDE, 1)?, result_norm: load(file, info, "$b.ple_norm_conv.weight", WIDE, 1)?,
+        line: Gpu.reserve(9 * WIDE * 4)?, raw: Gpu.reserve(FEW * WIDE * 4)?, table: Shelf { from: info.data_offset + table.offset, each: 72, kind: 20 },
+        factors: numbers(file, "qwen4exp.ple.layer_multipliers")?, sizes: numbers(file, "qwen4exp.ple.head_vocab_sizes")?,
+        offsets: numbers(file, "qwen4exp.ple.head_offsets")?, end: (gguf.get_u32(file, "qwen4exp.ple.eos_token_id") ?? 0).to_u64(),
+    }
+    if recall.factors.len() != 3 || recall.sizes.len() != 16 || recall.offsets.len() != 16 { fail ModelError { why: "the n-gram table has unexpected settings" } }
+    for h in 0..16 { if recall.offsets[h] + recall.sizes[h] > table.dims[1] { fail ModelError { why: "the n-gram table is too short" } } }
+    // The word table stays in the file: a token wants one row of it, and the card has better use for the room.
+    let words = find(file, info, "token_embd.weight")?
+    if words.dims[0] != DIM || words.dims[1] != VOCAB { fail ModelError { why: "the word table has an unexpected shape" } }
+    if !known(words.elem_type) || words.byte_len > VOCAB * WORD { fail ModelError { why: "the word table has format ${words.elem_type}, which has no program yet" } }
+    let embed = Shelf { from: info.data_offset + words.offset, each: words.byte_len / VOCAB, kind: words.elem_type }
+    let output = load(file, info, "output.weight", DIM, VOCAB)?
+    let head = load_mixer(file, info, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", 256)?
+    let drafter: Option<Drafter> = .None
+    if drafts {
+        let b = "blk.$LAYERS.nextn"
+        drafter = .Some(Drafter {
+            token_norm: load(file, info, "$b.enorm.weight", DIM, 1)?, stream_norm: load(file, info, "$b.hnorm.weight", WIDE, 1)?,
+            join: load(file, info, "$b.eh_proj.weight", 2 * DIM, DIM)?,
+            head: load_mixer(file, info, "$b.hc_head_norm.weight", "$b.hc_head_down.weight", "$b.hc_head_up.weight", 256)?,
+        })
+    }
+    let (_, size) = Desk.lay(0, FEW)
+    let (desk, _) = Desk.lay(Gpu.reserve(size)?, FEW)
+    let last = Gpu.reserve(WIDE * 4)?
+    let sizes: u64 = 0
+    for (_, size) in memories(layers, recall, last) { sizes += size }
+    let (copy, back) = (Gpu.reserve(sizes)?, Gpu.reserve(sizes)?)
+    let guessers = Cache.new(if drafts { GUESSERS } else { 0 }, std.num.max(guesser, 1), std.num.max(guesser, 1), [false], bits)?
+    guessers.writing = true
+    let free = Gpu.free()?
+    for l in layers { for s in l.shelves { if !is_quick(s.kind) || order_of(s.kind) != order_of(l.shelves[0].kind) { fail ModelError { why: "the experts are not in a format of whole numbers" } } } }
+    let room = if free > SPARE { free - SPARE } else { 0 }
+    // The smaller half of the layers get places of their size, so that more fit. ponytail: two sizes, there are five; each size needs room for two
+    // whole layers, which a long conversation doesn't leave.
+    let sorted = sizes_of.clone()
+    sorted.sort()
+    let small = sorted[LAYERS / 2 - 1]
+    let (_, most) = Desk.lay(0, STEP)
+    // Two layers of experts of each size, and what a long text borrows, stay out of the conversation's reach.
+    let least = 2 * EXPERTS * (small + slot) + most
+    if small < slot && room < least + CONTEXT / PIECE * piece_all(bits) {
+        small = slot
+        least = 2 * EXPERTS * slot + most
+    }
+    let small_ones: Vec<bool> = []
+    for size in sizes_of { small_ones.push(size <= small) }
+    let slots = std.num.min(LAYERS * EXPERTS, places(small, slot, room))
+    let bytes = slots / 2 * (small + slot) + slots % 2 * small
+    if bytes < least + piece_all(bits) { fail ModelError { why: "the card has no room for experts" } }
+    let context = std.num.min(CONTEXT, (bytes - least) / piece_all(bits) * PIECE)
+    let cache = Cache.new(slots, small, slot, small_ones, bits)?
+    let listed = Gpu.reserve(LIST)?
+    Gpu.clear(listed, LIST)?
+    Model { layers: move layers, embed, output, head: move head, recall: move recall, desk, cache: move cache, past: [], tops: [], row: 0, tracing: false, trace: [], blocks: BLOCKS, batch: BATCH, copy, kept: 0, heard: Gpu.reserve_here(FEW * USED * 8)?, stamp: 0, listed, context, drafter: move drafter, guessers: move guessers, last, back, asked: [], agreed: 0, guessed: 0, right: 0, gain: 0.3f32, pause: 0, coming: [], ahead: [], ahead_line: [] }
+}
+
+/// Where expert `e` of layer `l` is on the card, which it is copied to if it isn't there.
+fn Cache.fetch(mut c: Cache, file: [u8], shelves: [Shelf], l: u64, e: u64) -> u64 needs { Gpu } fails { GpuError } {
+    let id = l * EXPERTS + e
+    let slot = c.where[id].to_u64()
+    if c.where[id] == NOWHERE {
+        c.misses += 1
+        // An empty place, or when writing, that of the expert that was not used for longest. When reading, that of the one with the fewest uses: a
+        // text goes round and round the layers, so the oldest is needed next. ponytail: looks at every slot for each miss; keep them in order if this shows up in a profile
+        let fewest = std.u64.MAX
+        let (first, step) = c.kind(l)
+        for i in 0..(c.open + step - 1 - first) / step {
+            let s = first + i * step
+            if c.holds[s] == NOWHERE {
+                slot = s
+                break
+            }
+            let there = c.holds[s].to_u64()
+            // In a long text, those of the layers that it still has to go through leave last.
+            let uses = if c.writing { c.used[s] } else { c.counts[there].to_u64() + (if there / EXPERTS >= c.passed { 1 << 40 } else { 0 }) }
+            // Programs that were started may still use those of the last layer.
+            if uses < fewest && c.used[s] + 1 < c.now {
+                fewest = uses
+                slot = s
+            }
+        }
+        let left = std.u64.MAX
+        if c.holds[slot] != NOWHERE {
+            left = c.holds[slot].to_u64()
+            c.where[left] = NOWHERE
+        } else { c.full[first] += 1 }
+        c.place(file, shelves, id, slot, left)?
+    } else { c.hits += 1 }
+    c.used[slot] = c.now
+    c.spot(slot)
+}
+
+/// Copies expert `id` to place `slot`, which `left` had, if that is one.
+fn Cache.place(mut c: Cache, file: [u8], shelves: [Shelf], id: u64, slot: u64, left: u64) needs { Gpu } fails { GpuError } {
+    c.holds[slot] = id.to_u32()
+    c.where[id] = slot.to_u32()
+    let to = c.spot(slot)
+    let stage = c.stage
+    for i in 0..3 {
+        let s = shelves[i]
+        let from = s.from + id % EXPERTS * s.each
+        if is_arranged(s.kind) {
+            let (rows, cols) = if i == 2 { (DIM, HIDDEN) } else { (HIDDEN, DIM) }
+            Gpu.write_beside(stage, file[from..from + s.each])?
+            Gpu.run_beside("arrange_${s.kind}", (rows / 16, cols / 256), 256, [to, stage, rows, cols])?
+        } else { Gpu.write_beside(to, file[from..from + s.each])? }
+        to += s.room()
+        stage += s.room()
+    }
+    Gpu.run("moved", (1, 1), 1, [c.table, left, id, c.spot(slot)])?
+}
+
+/// Lends the last places of the cache out until `open` is set back. The experts there have to leave.
+fn Cache.lend(mut c: Cache, bytes: u64) -> u64 needs { Gpu } fails { GpuError } {
+    c.leave(places(c.small, c.slot, c.spot(c.room) - c.at - bytes))?
+    c.spot(c.open)
+}
+
+/// Makes room for a conversation of `tokens`, or gives back what a longer one had.
+fn Cache.hold(mut c: Cache, tokens: u64) needs { Gpu } fails { GpuError } {
+    let room = std.num.min(c.holds.len(), places(c.small, c.slot, c.end - c.at - (tokens + PIECE - 1) / PIECE * piece_all(c.bits)))
+    if room == c.room { return }
+    c.room = room
+    c.leave(room)?
+}
+
+/// Piece `i` of the conversation, for all layers.
+fn Cache.piece(c: Cache, i: u64) -> u64 { c.end - (i + 1) * piece_all(c.bits) }
+
+/// The first piece of the conversation, for the full attention in layer `l`.
+fn Cache.cells(c: Cache, l: u64) -> (u64, u64, u64) {
+    let (keys, size) = (c.piece(0) + l / 4 * piece_layer(c.bits), PIECE * keys_bytes(c.bits))
+    (keys, keys + size, keys + 2 * size)
+}
+
+/// Takes the experts out of all places from `open` on.
+fn Cache.leave(mut c: Cache, open: u64) needs { Gpu } fails { GpuError } {
+    c.open = open
+    let before = c.full[0] + c.full[1]
+    for s in c.open..c.holds.len() {
+        if c.holds[s] != NOWHERE {
+            c.where[c.holds[s].to_u64()] = NOWHERE
+            c.holds[s] = NOWHERE
+            c.full[if c.small == c.slot { 0 } else { s % 2 }] -= 1
+        }
+    }
+    if c.full[0] + c.full[1] == before { return }
+    c.tell_all()?
+}
+
+/// Tells the card where all experts are.
+fn Cache.tell_all(c: Cache) needs { Gpu } fails { GpuError } {
+    let at: Vec<u64> = Vec.with_capacity(c.where.len())
+    for s in c.where { at.push(if s == NOWHERE { 0 } else { c.spot(s.to_u64()) }) }
+    Gpu.write_u64(c.table, at)?
+}
+
+/// Takes over how often experts were used before, 4 bytes for each. Old use counts half, so that habits can change.
+pub fn Model.remember(mut m: Model, counts: [u8]) {
+    if counts.len() != LAYERS * EXPERTS * 4 { return }
+    for i in 0..LAYERS * EXPERTS { m.cache.counts[i] = (little(counts, i * 4, 4) / 2).to_u32() }
+    let known: Vec<u64> = []
+    for i in 0..LAYERS * EXPERTS { known.push(m.cache.counts[i].to_u64() << 32 | i) }
+    known.sort()
+    m.cache.next.clear()
+    for k in known { m.cache.next.push((k & 0xffffffff).to_u32()) }
+}
+
+/// What `remember` takes.
+pub fn Model.habits(m: Model) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(LAYERS * EXPERTS * 4)
+    for c in m.cache.counts { out.push_u32_le(c) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Which experts are where on the card, and what `fetch` knows about their use, for `line_up`.
+fn Model.lineup(m: Model) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(m.cache.now)
+    out.push_u64_le(m.cache.holds.len())
+    for v in m.cache.counts { out.push_u32_le(v) }
+    for s in 0..m.cache.holds.len() {
+        out.push_u32_le(m.cache.holds[s])
+        out.push_u64_le(m.cache.used[s])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Puts the experts where they were at `lineup`, and has the others read to memory, where a long text leaves most of them. Only what is
+/// different is copied. Returns how many that were.
+fn Model.line_up(mut m: Model, file: [u8], saved: [u8]) -> u64 needs { Gpu } fails { GpuError } {
+    let (head, places) = (16 + m.cache.counts.len() * 4, std.num.min(little(saved, 8, 8), m.cache.room))
+    m.cache.now = little(saved, 0, 8)
+    m.cache.next.clear()
+    for i in 0..m.cache.counts.len() { m.cache.counts[i] = little(saved, 16 + i * 4, 4).to_u32() }
+    let wanted: Vec<u32> = Vec.filled(m.cache.holds.len(), NOWHERE)
+    for s in 0..places {
+        let id = little(saved, head + s * 12, 4)
+        m.cache.used[s] = little(saved, head + s * 12 + 4, 8)
+        // Experts of other sizes since then may not fit there.
+        if id < LAYERS * EXPERTS {
+            let (first, step) = m.cache.kind(id / EXPERTS)
+            if s % step == first { wanted[s] = id.to_u32() }
+        }
+    }
+    for s in 0..wanted.len() {
+        let there = m.cache.holds[s]
+        if there != NOWHERE && there != wanted[s] {
+            m.cache.where[there.to_u64()] = NOWHERE
+            m.cache.holds[s] = NOWHERE
+        }
+    }
+    m.cache.tell_all()?
+    let (moved, full): (u64, [u64; 2]) = (0, [0, 0])
+    for s in 0..wanted.len() {
+        if wanted[s] == NOWHERE { continue }
+        full[if m.cache.small == m.cache.slot { 0 } else { s % 2 }] += 1
+        if m.cache.holds[s] == NOWHERE {
+            let id = wanted[s].to_u64()
+            m.cache.place(file, m.layers[id / EXPERTS].shelves, id, s, std.u64.MAX)?
+            moved += 1
+        }
+    }
+    m.cache.full = full
+    let sum: u64 = 0
+    for id in 0..LAYERS * EXPERTS {
+        if m.cache.where[id] != NOWHERE { continue }
+        for s in m.layers[id / EXPERTS].shelves {
+            let at = s.from + id % EXPERTS * s.each
+            while at < s.from + (id % EXPERTS + 1) * s.each {
+                sum += file[at].to_u64()
+                at += 4096
+            }
+        }
+    }
+    if sum == std.u64.MAX { m.cache.now += 1 }
+    moved
+}
+
+/// Leaves only `bytes` to the experts and the conversation, so that tests on different days have as much. False if there is less.
+fn Model.limit(mut m: Model, bytes: u64) -> bool {
+    if m.cache.end - m.cache.at < bytes { return false }
+    let n = places(m.cache.small, m.cache.slot, bytes)
+    m.cache.end = m.cache.at + bytes
+    m.cache.holds = Vec.filled(n, NOWHERE)
+    m.cache.used = Vec.filled(n, 0u64)
+    m.cache.room = n
+    m.cache.open = n
+    true
+}
+
+/// Copies one more expert that was often used before to a free place on the card, or has it read to memory when there is none. False if there is nothing left to do.
+pub fn Model.warm(mut m: Model, file: [u8]) -> bool needs { Gpu, Maps } fails { GpuError } {
+    if m.guessers.full[0] < m.guessers.holds.len() {
+        let e = m.guessers.full[0]
+        // In order, as nothing is known about them. Some may be there already.
+        for i in 0..EXPERTS { if m.guessers.where[(e + i) % EXPERTS] == NOWHERE {
+            let _ = m.guessers.fetch(file, m.layers[LAYERS].shelves, 0, (e + i) % EXPERTS)?
+            return true
+        } }
+    }
+    let id: u64 = 0
+    loop {
+        id = (m.cache.next.pop() catch { NotFound => return false }).to_u64()
+        if m.cache.where[id] == NOWHERE { break }
+    }
+    if m.cache.is_full(id / EXPERTS) {
+        for s in m.layers[id / EXPERTS].shelves { read_soon(file, s.from + id % EXPERTS * s.each, s.each) }
+        return true
+    }
+    // The disk works on some that come later at the same time.
+    if m.cache.next.len() > 16 {
+        let later = m.cache.next[m.cache.next.len() - 16].to_u64()
+        for s in m.layers[later / EXPERTS].shelves { read_soon(file, s.from + later % EXPERTS * s.each, s.each) }
+    }
+    let now = m.cache.now
+    // As if it was used long ago, those that were used most the latest.
+    m.cache.now = m.cache.next.len() + 1
+    let _ = m.cache.fetch(file, m.layers[id / EXPERTS].shelves, id / EXPERTS, id % EXPERTS)?
+    m.cache.now = now
+    true
+}
+
+/// How many rows of a matrix a group of threads works out for a few tokens. `multiply` of `kernels.cu` chooses in the same way.
+fn rows_each(rows: u64) -> u64 { if rows >= 1024 { 8 } else { 4 } }
+
+fn multiply(d: Desk, y: u64, w: Matrix, x: u64, n: u64) needs { Gpu } fails { GpuError } {
+    if n <= FEW {
+        let _ = together(d, x, n, [(y, w)], 0)?
+        return
+    }
+    // `quick` takes 512 columns at a time, and the mixers of the layer that guesses have a matrix with 256.
+    if n <= 4 * FEW && !(is_quick(w.kind) && w.cols < 512) {
+        let at: u64 = 0
+        while at < n {
+            let some = std.num.min(FEW, n - at)
+            let _ = together(d, x + at * w.cols * 4, some, [(y + at * w.rows * 4, w)], 0)?
+            at += some
+        }
+        return
+    }
+    let from = digits(d.digits, w.kind, x, w.cols, n)?
+    many(y, w, from, n)?
+}
+/// A matrix times many tokens, which are digits if its format wants those.
+fn many(y: u64, w: Matrix, from: u64, n: u64) needs { Gpu } fails { GpuError } {
+    let beside = std.num.min((n + 127) / 128, 4)
+    Gpu.run("many_${w.kind}", (beside, (w.rows + 127) / 128 * (((n + 127) / 128 + beside - 1) / beside)), 256, [y, w.at, from, w.rows, w.cols, n])?
+}
+
+/// Several matrices, each with where its result goes, that take the same `x` of a few tokens. `had` is the order in which `d.digits` has the digits of `x` already,
+/// or 0. Returns the one that it has afterwards.
+fn together(d: Desk, x: u64, n: u64, all: [(u64, Matrix)], had: u64) -> u64 needs { Gpu } fails { GpuError } {
+    let order = had
+    for (y, w) in all {
+        if is_quick(w.kind) {
+            if order != order_of(w.kind) {
+                order = order_of(w.kind)
+                few_digits(d.digits, order, x, w.cols, n, 0)?
+            }
+            quick(y, w, d.digits, n)?
+        } else {
+            Gpu.run("${if n == 1 { "mul" } else { "few" }}_${w.kind}", ((w.rows + rows_each(w.rows) - 1) / rows_each(w.rows), 1), 128, [y, w.at, x, w.rows, w.cols, n])?
+        }
+    }
+    order
+}
+/// A matrix times digits in the order that its format wants.
+fn quick(y: u64, w: Matrix, digits: u64, n: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run(quick_name(w, n), (quick_groups(w.rows, w.cols), 1), quick_threads(w.kind, w.cols), [y, w.at, digits, w.rows, w.cols, n])?
+}
+/// Digits for `quick` and `own`, in the order that they want them. If there is an `up`, x is the gate for it.
+fn few_digits(to: u64, order: u64, x: u64, cols: u64, n: u64, up: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run("digits", ((cols * n + 2047) / 2048, 1), 256, [to, x, cols, n, up, order, 0, 0])?
+}
+// The same choices as in `kernels.cu`: `woven`, `multiply_few`, `ahead_cols` and `few_warps`.
+fn order_of(kind: u32) -> u64 { if kind == 23 { 2 } else { 1 } }
+fn quick_name(w: Matrix, n: u64) -> str {
+    if w.cols == 512 { return "quick_512_${w.kind}" }
+    if n <= 4 && (w.kind == 13 || w.kind == 8 || w.kind == 21 || w.kind == 23) { "ahead_${w.kind}" } else { "quick_${w.kind}" }
+}
+fn quick_groups(rows: u64, cols: u64) -> u64 { if cols == 512 { (rows + 63) / 64 } else { (rows + 15) / 16 } }
+fn quick_threads(kind: u32, cols: u64) -> u64 { if cols == 512 || kind == 13 || kind == 12 || kind == 8 { 128 } else { 256 } }
+/// Whether the tensor cores are quicker for a few tokens too. Weights of 8 bits only wait for memory.
+fn is_quick(kind: u32) -> bool { kind != 8 && is_whole(kind) }
+
+/// The number formats that are whole numbers times a scale.
+const WHOLE: [u32; 8] = [8, 12, 13, 16, 17, 21, 22, 23]
+/// The bytes of 32 numbers as digits, with their scale and sum.
+const DIGITS: u64 = 72
+
+/// What a matrix of format `kind` multiplies: `n` rows of `x` as digits, which are put at `to`, or `x` itself.
+fn digits(to: u64, kind: u32, x: u64, cols: u64, n: u64) -> u64 needs { Gpu } fails { GpuError } {
+    if !is_whole(kind) { return x }
+    Gpu.run("digits", ((cols * n + 2047) / 2048, 1), 256, [to, x, cols, n, 0, 0, 0, 0])?
+    to
+}
+
+fn is_whole(kind: u32) -> bool {
+    for k in WHOLE { if k == kind { return true } }
+    false
+}
+
+/// Divides each part of `dim` numbers by its size.
+fn level(y: u64, x: u64, w: Matrix, dim: u64, parts: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run("level", (parts, 1), 256, [y, x, w.at, dim, w.cols / dim])?
+}
+
+/// Makes `d.x` from the streams, and how much each of them gets back. For a few tokens it can write the digits of `d.x` at once: `made` is where to and in which
+/// order, twice, or 0. Returns whether it did.
+fn gather(d: Desk, m: Mixer, n: u64, made: (u64, u64, u64, u64)) -> bool needs { Gpu } fails { GpuError } {
+    // The mixer after the last layer isn't in a format of whole numbers.
+    if n <= FEW && is_whole(m.down.kind) && is_whole(m.up.kind) {
+        // All 4 streams are a row, and a part of the groups takes each.
+        Gpu.run("pour", (n * 4, 1), 256, [d.digits, d.streams, m.norm.at, d.level, order_of(m.down.kind)])?
+        Gpu.run(quick_name(m.down, n), (quick_groups(m.down.rows, m.down.cols), 4), quick_threads(m.down.kind, m.down.cols), [d.both, m.down.at, d.digits, m.down.rows, m.down.cols, n])?
+        Gpu.run("low_few", (n, 1), 32, [d.short, d.shares, d.both, m.down.rows, m.down.rows * n, order_of(m.up.kind)])?
+        Gpu.run("widen_${m.up.kind}", (64, 1), 256, [d.x, m.up.at, d.short, d.streams, m.norm.at, n, d.level, made.0, made.1, made.2, made.3])?
+        return made.0 != 0
+    }
+    // For many tokens, `pour` saves writing the streams out once more.
+    let poured = n > 4 * FEW && is_whole(m.down.kind)
+    if poured {
+        Gpu.run("pour", (n * 4, 1), 256, [d.digits, d.streams, m.norm.at, d.level, 0])?
+        many(d.both, m.down, d.digits, n)?
+    } else {
+        level(d.level, d.streams, m.norm, DIM, n * 4)?
+        multiply(d, d.both, m.down, d.level, n)?
+    }
+    Gpu.run("low", (n, 1), 256, [d.short, d.shares, d.both, m.down.rows, 0])?
+    multiply(d, d.gates, m.up, d.short, n)?
+    Gpu.run("mix", (n * 8, 1), 256, if poured { [d.x, d.streams, d.gates, m.norm.at, d.level] } else { [d.x, d.level, d.gates, 0, 0] })?
+    false
+}
+
+/// Takes `n` tokens into the layer's memory.
+fn Linear.advance(a: Linear, d: Desk, qkvz: u64, ba: u64, n: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run("conv", (32, 1), 256, [qkvz, a.taps.at, a.line, n, 12288])?
+    Gpu.run("one_long", (32, n), 128, [qkvz])?
+    Gpu.run("delta", (128, 1), 128, [d.core, qkvz, ba, a.state, a.decay.at, a.bias.at, n])?
+}
+
+/// `had`: see `together`.
+fn Linear.run(a: Linear, d: Desk, n: u64, had: u64) needs { Gpu } fails { GpuError } {
+    if n <= FEW { let _ = together(d, d.x, n, [(d.qkvz, a.qkvz), (d.ba, a.ba)], had)? } else {
+        multiply(d, d.qkvz, a.qkvz, d.x, n)?
+        multiply(d, d.ba, a.ba, d.x, n)?
+    }
+    if d.saving {
+        Gpu.copy(a.raw, d.qkvz, n * 12288 * 4)?
+        Gpu.copy(a.raw + FEW * 12288 * 4, d.ba, n * 64 * 4)?
+    }
+    a.advance(d, d.qkvz, d.ba, n)?
+    Gpu.run("settle", (32, n), 128, [d.core, d.qkvz, a.norm.at])?
+    multiply(d, d.y, a.out, d.core, n)?
+}
+
+/// Makes the layer remember tokens. `cells` is where the first piece has its keys, its values and those of blocks. `had` and the result: see `together`.
+fn Attention.keep(a: Attention, d: Desk, cells: (u64, u64, u64), past: u64, n: u64, had: u64) -> u64 needs { Gpu } fails { GpuError } {
+    let i = a.index
+    let order = had
+    if n <= FEW { order = together(d, d.x, n, [(d.k, a.k), (d.v, a.v), (d.short, i.k)], had)? } else {
+        multiply(d, d.k, a.k, d.x, n)?
+        multiply(d, d.v, a.v, d.x, n)?
+        multiply(d, d.short, i.k, d.x, n)?
+    }
+    level(d.level, d.k, a.k_norm, 256, n * 2)?
+    let (keys, values, block_keys) = cells
+    Gpu.run("keep", (n * 2, 1), 256, [keys, values, d.level, d.v, past])?
+    if d.saving { Gpu.copy(i.raw, d.short, n * 128 * 4)? }
+    let whole = (past + n) / 4 - past / 4
+    if whole > 0 { Gpu.run("pool", (whole, 1), 128, [block_keys, d.short, i.tail, i.k_norm.at, past])? }
+    Gpu.run("tail", (std.num.min(n, 4), 1), 128, [i.tail, d.short, past, n])?
+    order
+}
+
+fn Attention.run(a: Attention, d: Desk, cells: (u64, u64, u64), past: u64, n: u64, blocks: u64, had: u64) needs { Gpu } fails { GpuError } {
+    let order = a.keep(d, cells, past, n, had)?
+    let i = a.index
+    let far = (past + n) / 4 > blocks
+    if n <= FEW { let _ = if far { together(d, d.x, n, [(d.qkvz, a.q), (d.k, i.q)], order)? } else { together(d, d.x, n, [(d.qkvz, a.q)], order)? } } else {
+        multiply(d, d.qkvz, a.q, d.x, n)?
+        if far { multiply(d, d.k, i.q, d.x, n)? }
+    }
+    let (keys, values, block_keys) = cells
+    let picked: u64 = 0
+    if far {
+        picked = d.picked
+        level(d.v, d.k, i.q_norm, 128, n * 4)?
+        let at: u64 = 0
+        while at < n {
+            let some = std.num.min(LOOKING, n - at)
+            // The raw queries are not needed any more: their place has room for the turned ones.
+            let (queries, few) = (d.k + at * 512 * 4, n <= FEW)
+            Gpu.run("turn_pairs", ((some + 1) / 2, 1), 256, [queries, d.v + at * 512 * 4, past + at, some])?
+            Gpu.run(if few { "score_few" } else { "score_blocks" }, (((past + at + some) / 4 + 511) / 512, if few { (some + 1) / 2 } else { (some + 7) / 8 }), 256, [d.fit, queries, block_keys, past + at, some])?
+            Gpu.run(if few { "best_few" } else { "best_blocks" }, (some, 1), 512, [picked + at * blocks * 4, d.fit, past + at, blocks])?
+            at += some
+        }
+    }
+    if n <= FEW {
+        let most = if picked != 0 { blocks * 4 + 3 } else { past + n }
+        let parts = (most + 255) / 256
+        Gpu.run("attend_part", (2 * parts, n), 512, [0, d.qkvz, a.q_norm.at, keys, values, past, picked, blocks, 0, d.fit])?
+        Gpu.run("attend_join", (16, n), 256, [d.core, d.qkvz, d.fit, parts])?
+    } else { Gpu.run("attend_many", (2, n), 512, [d.core, d.qkvz, a.q_norm.at, keys, values, past, picked, blocks])? }
+    multiply(d, d.y, a.out, d.core, n)?
+}
+
+/// Runs the experts of layer `l` for `n` tokens.
+fn Model.experts(mut m: Model, file: [u8], l: u64, n: u64) needs { Gpu, Maps } fails { GpuError } {
+    let d = m.desk
+    let s = m.layers[l].shared
+    let shelves = m.layers[l].shelves
+    if n <= FEW { return m.few_experts(file, d, l, n)? }
+    // Sweep by sweep, what the shared expert says and which others each token wants. Of x only the digits stay.
+    for from in m.starts(n, SWEEP) {
+        let some = std.num.min(m.batch * SWEEP, n - from)
+        let part = d.sweep(from)
+        part.shares += from * 16
+        for at in m.starts(some, GATHER) { let _ = gather(part.part(at), m.layers[l].mixers[1], std.num.min(m.batch * GATHER, some - at), (0, 0, 0, 0))? }
+        multiply(d, d.gate, s.gate, d.x, some)?
+        multiply(d, d.up, s.up, d.x, some)?
+        Gpu.run("gated", (some * 2, 1), 256, [d.gate, d.gate, d.up, some * HIDDEN])?
+        multiply(d, d.shared, s.down, d.gate, some)?
+        multiply(d, d.open, s.open, d.x, some)?
+        multiply(d, d.scores, s.router, d.x, some)?
+        Gpu.run("choose", (some, 1), s.router.rows, [d.chosen + from * USED * 4, d.weights + from * USED * 4, d.scores, s.router.rows, 0, 0, 0])?
+        Gpu.run("join_shared", (some * 8, 1), 256, [d.sums + from * DIM * 4, d.shared, d.open])?
+        // Both matrices of all experts take the same x.
+        let _ = digits(d.inputs + from * DIM / 32 * DIGITS, shelves[0].kind, d.x, DIM, some)?
+    }
+    let x = d.inputs
+    let chosen: Vec<u32> = Vec.filled(n * USED, 0u32)
+    Gpu.read_u32(mut chosen, d.chosen)?
+    // All jobs, a token at an expert each, in the order of the experts.
+    let next: Vec<u64> = Vec.filled(s.router.rows + 1, 0u64)
+    for e in chosen {
+        next[e.to_u64() + 1] += 1
+        m.cache.counts[l * EXPERTS + e.to_u64()] += 1
+    }
+    for e in 0..s.router.rows {
+        if next[e + 1] > 0 && m.cache.where[l * EXPERTS + e] == NOWHERE { for s in shelves { read_soon(file, s.from + e * s.each, s.each) } }
+        next[e + 1] += next[e]
+    }
+    let sorted: Vec<u32> = Vec.filled(chosen.len(), 0u32)
+    for i in 0..chosen.len() {
+        let e = chosen[i].to_u64()
+        sorted[next[e]] = i.to_u32()
+        next[e] += 1
+    }
+    // Which place each token has in a list, from 1 on.
+    let place: Vec<u32> = Vec.filled(n, 0u32)
+    // As many as there is room for at a time; up to 128 jobs of an expert are a group.
+    let done: u64 = 0
+    while done < sorted.len() {
+        let end = std.num.min(done + BATCH * USED, sorted.len())
+        let (experts, starts, from): (Vec<u64>, Vec<u32>, Vec<u32>) = ([], [], [])
+        let (listed, rows): (Vec<u32>, Vec<u32>) = ([], [])
+        for i in done..end {
+            let (job, row) = (sorted[i].to_u64(), i - done)
+            let e = chosen[job].to_u64()
+            if experts.len() == 0 || experts[experts.len() - 1] != e || row - starts[starts.len() - 1].to_u64() == 128 {
+                experts.push(e)
+                starts.push(row.to_u32())
+            }
+            let t = job / USED
+            from.push(t.to_u32())
+            if place[t] == 0 {
+                listed.push(t.to_u32())
+                place[t] = listed.len().to_u32()
+                for _ in 0..USED { rows.push(0) }
+            }
+            rows[(place[t].to_u64() - 1) * USED + job % USED] = (row + 1).to_u32()
+        }
+        for t in listed { place[t.to_u64()] = 0 }
+        m.some_experts(file, d, l, x, experts, move starts, from, listed, rows)?
+        done = end
+    }
+}
+
+/// The bytes of the list that `choose` makes for `own`: 16 for each job, and the count.
+const LIST: u64 = FEW * USED * 16 + 16
+
+/// Starts those jobs of `jobs` whose experts are on the card. `listed` is the list from `choose`, `at` is where the card finds the experts of the layer, `x` the digits of what they take.
+fn own(d: Desk, listed: u64, shelves: [Shelf], at: u64, x: u64, n: u64, jobs: u64, count: u64) needs { Gpu } fails { GpuError } {
+    let (up, down) = (shelves[0].room(), shelves[0].room() + shelves[1].room())
+    let (groups, threads) = (quick_groups(HIDDEN, DIM), quick_threads(shelves[0].kind, DIM))
+    if shelves[0].kind == shelves[1].kind {
+        // One start for both is up to 13% faster than two.
+        Gpu.run("own_${shelves[0].kind}", (groups, count * 2), threads, [d.gate, at, x, HIDDEN, DIM, n, jobs, listed, 0, USED, up, d.up])?
+    } else {
+        Gpu.run("own_${shelves[0].kind}", (groups, count), threads, [d.gate, at, x, HIDDEN, DIM, n, jobs, listed, 0, USED, 0, 0])?
+        Gpu.run("own_${shelves[1].kind}", (groups, count), quick_threads(shelves[1].kind, DIM), [d.up, at, x, HIDDEN, DIM, n, jobs, listed, up, USED, 0, 0])?
+    }
+    few_digits(d.digits, order_of(shelves[2].kind), d.gate, HIDDEN, n * USED, d.up)?
+    Gpu.run("own_512_${shelves[2].kind}", (quick_groups(DIM, HIDDEN), count), quick_threads(shelves[2].kind, HIDDEN), [d.made, at, d.digits, DIM, HIDDEN, n, jobs, listed, down, 1, 0, 0])?
+}
+
+/// The second half of layer `l` for a few tokens. The card starts at once with the experts that it has, and the others are brought meanwhile.
+fn Model.few_experts(mut m: Model, file: [u8], d: Desk, l: u64, n: u64) needs { Gpu, Maps } fails { GpuError } {
+    let shelves = m.layers[l].shelves
+    let s = m.layers[l].shared
+    let (all, first) = (n * USED, if l < LAYERS { l * EXPERTS } else { 0 })
+    let table = (if l < LAYERS { m.cache.table } else { m.guessers.table }) + first * 8
+    // The shared expert's gate and up are at the end of the places for the others.
+    let (gate, up) = (d.gate + n * USED * HIDDEN * 4, d.up + n * USED * HIDDEN * 4)
+    // The experts and the shared one take the same digits, in one order or in both.
+    let order = order_of(shelves[0].kind)
+    let other = [s.gate, s.up].any { w => is_quick(w.kind) && order_of(w.kind) != order }
+    let second = if other { d.digits } else { 0 }
+    if !gather(d, m.layers[l].mixers[1], n, (d.inputs, order, second, 3 - order))? {
+        Gpu.run("digits", (n, 1), 256, [d.inputs, d.x, DIM, n, 0, order, second, 3 - order])?
+    }
+    if n <= 4 && s.gate.kind == s.up.kind && is_quick(s.gate.kind) && quick_name(s.gate, n) == "ahead_${s.gate.kind}" {
+        // Both at once: each alone would leave most of the card idle.
+        Gpu.run("both_${s.gate.kind}", (quick_groups(s.gate.rows, s.gate.cols), 2), quick_threads(s.gate.kind, s.gate.cols), [gate, s.gate.at, if order_of(s.gate.kind) == order { d.inputs } else { d.digits }, s.gate.rows, s.gate.cols, n, s.up.at, up])?
+    } else {
+        for (y, w) in [(gate, s.gate), (up, s.up)] {
+            if is_quick(w.kind) { quick(y, w, if order_of(w.kind) == order { d.inputs } else { d.digits }, n)? } else { let _ = together(d, d.x, n, [(y, w)], 0)? }
+        }
+    }
+    if s.router.kind == 30 && s.open.kind == 0 && s.open.rows == 1 {
+        Gpu.run("route", ((s.router.rows + rows_each(s.router.rows) - 1) / rows_each(s.router.rows) + 1, 1), 128, [d.scores, s.router.at, d.x, s.router.rows, s.router.cols, n, d.open, s.open.at])?
+    } else { let _ = together(d, d.x, n, [(d.scores, s.router), (d.open, s.open)], 0)? }
+    m.stamp = m.stamp % 4294967295 + 1
+    // The shared expert first, as the others need the place of its digits, which can be made while the card chooses.
+    let beside = is_quick(s.down.kind) && s.router.rows == 256
+    if beside {
+        Gpu.run("choose_digits", (n + (HIDDEN * n + 2047) / 2048, 1), 256, [d.chosen, d.weights, d.scores, s.router.rows, m.heard, m.stamp, m.listed, n, d.digits, gate, HIDDEN, n, up, order_of(s.down.kind), 0, 0])?
+    } else { Gpu.run("choose", (n, 1), s.router.rows, [d.chosen, d.weights, d.scores, s.router.rows, m.heard, m.stamp, m.listed])? }
+    if is_quick(s.down.kind) {
+        if !beside { few_digits(d.digits, order_of(s.down.kind), gate, HIDDEN, n, up)? }
+        quick(d.shared, s.down, d.digits, n)?
+    } else {
+        Gpu.run("gated", (n * 2, 1), 256, [gate, gate, up, n * HIDDEN])?
+        multiply(d, d.shared, s.down, gate, n)?
+    }
+    own(d, m.listed, shelves, table, d.inputs, n, std.u64.MAX >> (64 - all), all)?
+    let chosen: Vec<u64> = Vec.filled(all, 0u64)
+    Gpu.await(mut chosen, m.heard, m.stamp)?
+    let (missing, count): (u64, u64) = (0, 0)
+    for i in 0..all {
+        let e = chosen[i] & 0xffffffff
+        chosen[i] = e
+        if l < LAYERS { m.cache.counts[first + e] += 1 }
+        let slot = if l < LAYERS { m.cache.where[first + e] } else { m.guessers.where[e] }
+        if slot == NOWHERE {
+            missing = missing | 1 << i
+            count += 1
+            for s in shelves { read_soon(file, s.from + e * s.each, s.each) }
+        } else if l < LAYERS {
+            // Before anything is brought, as that must not take the place of an expert that is at work.
+            m.cache.used[slot.to_u64()] = m.cache.now
+            m.cache.hits += 1
+        }
+    }
+    if count > 0 {
+        for i in 0..all { if missing >> i & 1 == 1 { let _ = if l < LAYERS { m.cache.fetch(file, shelves, l, chosen[i])? } else { m.guessers.fetch(file, shelves, 0, chosen[i])? } } }
+        own(d, m.listed, shelves, table, d.inputs, n, missing, count)?
+    }
+    Gpu.run("join_few", (n * 8, 1), 256, [d.streams, d.made, d.weights, d.shared, d.open, d.shares])?
+}
+
+/// In how many parts `each_*` does a group of jobs. As in `each` of `kernels.cu`: IQ2_XS and IQ2_S.
+fn halves(kind: u32) -> u64 { if kind == 17 || kind == 22 { 2 } else { 1 } }
+
+/// Runs groups of jobs. `starts` has the first job of each, `from` the token of each job, `rows` where the result of each choice will be, from 1 on.
+fn Model.some_experts(mut m: Model, file: [u8], d: Desk, l: u64, x: u64, experts: [u64], move starts: Vec<u32>, from: [u32], listed: [u32], rows: [u32]) needs { Gpu } fails { GpuError } {
+    let shelves = m.layers[l].shelves
+    let (groups, jobs) = (experts.len(), from.len())
+    // The addresses of all gate matrices, then of the up matrices, then of the down matrices.
+    let matrices: Vec<u64> = Vec.filled(3 * groups, 0u64)
+    for g in 0..groups {
+        let at = m.cache.fetch(file, shelves, l, experts[g])?
+        matrices[g] = at
+        matrices[groups + g] = at + shelves[0].room()
+        matrices[2 * groups + g] = at + shelves[0].room() + shelves[1].room()
+    }
+    Gpu.write_u64(d.matrices, matrices)?
+    // All lists in one copy.
+    starts.push(jobs.to_u32())
+    for t in from { starts.push(t) }
+    for t in listed { starts.push(t) }
+    for r in rows { starts.push(r) }
+    Gpu.write_u32(d.jobs, starts)?
+    let (tokens, list) = (d.jobs + (groups + 1) * 4, d.jobs + (groups + 1 + jobs) * 4)
+    let w = d.matrices
+    Gpu.run("each_${shelves[0].kind}", (HIDDEN / 128, groups * halves(shelves[0].kind)), 256, [d.gate, w, x, HIDDEN, DIM, tokens, d.jobs])?
+    Gpu.run("each_${shelves[1].kind}", (HIDDEN / 128, groups * halves(shelves[1].kind)), 256, [d.up, w + groups * 8, x, HIDDEN, DIM, tokens, d.jobs])?
+    Gpu.run("gated", (jobs * 2, 1), 256, [d.gate, d.gate, d.up, jobs * HIDDEN])?
+    let between = digits(d.digits, shelves[2].kind, d.gate, HIDDEN, jobs)?
+    Gpu.run("each_${shelves[2].kind}", (DIM / 128, groups * halves(shelves[2].kind)), 256, [d.made, w + groups * 16, between, DIM, HIDDEN, 0, d.jobs])?
+    Gpu.run("join", (listed.len() * 8, 1), 256, [d.sums, d.made, d.weights, list, list + listed.len() * 4])?
+}
+
+/// The rows of the n-gram table for the last token of `line`: 8 for it and the one before, 8 for the last three. Nothing before an end counts.
+fn Recall.rows(r: Recall, line: [u32]) -> Vec<u64> {
+    let n = line.len()
+    let one = if n > 1 { line[n - 2].to_u64() } else { r.end }
+    let two = if n > 2 && one != r.end { line[n - 3].to_u64() } else { r.end }
+    let pair = (line[n - 1].to_u64() * r.factors[0]) ^ (one * r.factors[1])
+    let triple = pair ^ (two * r.factors[2])
+    let out: Vec<u64> = []
+    for h in 0..16 { out.push((if h < 8 { pair } else { triple }) % r.sizes[h] + r.offsets[h]) }
+    out
+}
+
+/// The rows for the last `n` tokens. They lie all over a big file, so the disk gets to know many before the first one is waited for. They are
+/// copied at once, because experts that are read meanwhile can push them out of memory again.
+fn Recall.fetch(r: Recall, file: [u8], line: [u32], n: u64) -> Vec<u8> needs { Maps } {
+    let raw = std.bytes.Bytes.with_capacity(n * 16 * r.table.each)
+    let starts: Vec<u64> = Vec.with_capacity(65536)
+    for t in 0..n {
+        for row in r.rows(line[..line.len() - n + t + 1]) {
+            starts.push(r.table.from + row * r.table.each)
+            read_soon(file, starts[starts.len() - 1], r.table.each)
+        }
+        if starts.len() == 65536 || t + 1 == n {
+            for from in starts { raw.push_bytes(file[from..from + r.table.each]) }
+            starts.clear()
+        }
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Has the disk look for the rows that the last of a few `more` tokens will want. Only the two tokens before it matter.
+fn Model.foresee(m: Model, file: [u8], more: [u32]) needs { Maps } {
+    let line = m.past[m.past.len() - std.num.min(m.past.len(), 2)..].to_vec()
+    for t in more { line.push(t) }
+    let table = m.recall.table
+    for row in m.recall.rows(line) { read_soon(file, table.from + row * table.each, table.each) }
+}
+
+fn Recall.run(r: Recall, d: Desk, raw: [u8], n: u64) needs { Gpu } fails { GpuError } {
+    let order: Vec<u32> = []
+    for i in 0..n * 16 { order.push(i.to_u32()) }
+    Gpu.write(d.rows, raw)?
+    // Nothing is in there yet, and it has room for these.
+    Gpu.write_u32(d.gate, order)?
+    Gpu.run("pick_20", (n * 16, 1), 256, [d.read, d.rows, d.gate, 128, 1])?
+    multiply(d, d.gates, r.key, d.read, n)?
+    level(d.key, d.gates, r.key_norm, DIM, n * 4)?
+    multiply(d, d.value, r.value, d.read, n)?
+    level(d.query, d.streams, r.query_norm, DIM, n * 4)?
+    Gpu.run("let_in", (n * 4, 1), 256, [d.let_in, d.key, d.query, d.value])?
+    level(d.level_in, d.let_in, r.result_norm, DIM, n * 4)?
+    if d.saving { Gpu.copy(r.raw, d.level_in, n * WIDE * 4)? }
+    Gpu.run("recall", (32, 1), 256, [d.streams, d.let_in, d.level_in, r.taps.at, r.line, n])?
+}
+
+fn Model.note(mut m: Model, d: Desk, n: u64) needs { Gpu } fails { GpuError } {
+    let now: Vec<f32> = Vec.filled(n * WIDE, 0.0f32)
+    Gpu.read_f32(mut now, d.streams)?
+    for v in now { m.trace.push(v) }
+}
+
+/// Where `n` tokens are cut, to take `batches` at a time.
+fn Model.starts(m: Model, n: u64, batches: u64) -> Vec<u64> {
+    let (each, out): (u64, Vec<u64>) = (m.batch * batches, [])
+    for i in 0..(n + each - 1) / each { out.push(i * each) }
+    out
+}
+
+/// The desk for the sweep that starts at token `at`: only the streams are kept for all tokens.
+fn Desk.sweep(d: Desk, at: u64) -> Desk {
+    let out = d
+    out.streams += at * WIDE * 4
+    out
+}
+
+/// The desk for the batch that starts at token `at` of a sweep.
+fn Desk.part(d: Desk, at: u64) -> Desk {
+    let out = d.sweep(at)
+    out.x += at * DIM * 4
+    out.y += at * DIM * 4
+    out.shares += at * 16
+    out
+}
+
+/// Copies all experts of layer `l` that are missing on the card, while it works.
+fn Model.bring(mut m: Model, file: [u8], l: u64) needs { Gpu } fails { GpuError } {
+    let shelves = m.layers[l].shelves
+    for e in 0..EXPERTS { if m.cache.where[l * EXPERTS + e] == NOWHERE { let _ = m.cache.fetch(file, shelves, l, e)? } }
+}
+
+fn Model.expect(m: Model, file: [u8], l: u64) needs { Maps } {
+    for (from, size) in m.missing(l) { read_soon(file, from, size) }
+}
+
+/// Where the experts of layer `l` that the card doesn't have are in the file, and their sizes.
+fn Model.missing(m: Model, l: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for s in m.layers[l].shelves {
+        for e in 0..EXPERTS { if m.cache.where[l * EXPERTS + e] == NOWHERE { out.push((s.from + e * s.each, s.each)) } }
+    }
+    out
+}
+
+/// The first half of layer `l` for a sweep: tokens look at those before them. `rows` are those of the n-gram table for the sweep.
+fn Model.look(m: Model, d: Desk, rows: [u8], l: u64, past: u64, n: u64) needs { Gpu } fails { GpuError } {
+    if l == RECALLS { for at in m.starts(n, 1) { 
+        let (some, row) = (std.num.min(m.batch, n - at), m.recall.table.each * 16)
+        m.recall.run(d.part(at), rows[at * row..(at + some) * row], some)?
+     } }
+    // A few tokens are one part, and what takes them first says how it wants the digits.
+    let order: u64 = 0
+    if n <= FEW {
+        if m.layers[l].linear is .Some(a) { if is_quick(a.qkvz.kind) { order = order_of(a.qkvz.kind) } }
+        if m.layers[l].attention is .Some(a) { if is_quick(a.k.kind) { order = order_of(a.k.kind) } }
+    }
+    let made = false
+    for at in m.starts(n, GATHER) { made = gather(d.part(at), m.layers[l].mixers[0], std.num.min(m.batch * GATHER, n - at), (if order > 0 { d.digits } else { 0 }, order, 0, 0))? }
+    let had = if made { order } else { 0 }
+    for at in m.starts(n, 1) {
+        let (d, some) = (d.part(at), std.num.min(m.batch, n - at))
+        if m.layers[l].linear is .Some(a) { a.run(d, some, had)? }
+        if m.layers[l].attention is .Some(a) { a.run(d, m.cache.cells(l), past + at, some, m.blocks, had)? }
+    }
+    Gpu.run("add_shares", (n * 32, 1), 256, [d.streams, d.y, d.shares])?
+}
+
+/// Reads tokens and returns every token's score for being next.
+pub fn Model.read(mut m: Model, file: [u8], tokens: [u32]) -> Vec<f32> needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    let scores: Vec<f32> = []
+    let at: u64 = 0
+    while at < tokens.len() {
+        let end = std.num.min(at + m.batch * SWEEP * LONG, tokens.len())
+        if end < tokens.len() { m.coming = tokens[end..std.num.min(end + m.batch * SWEEP * LONG, tokens.len())].to_vec() }
+        scores = m.step(file, tokens[at..end])?
+        m.tracing = false
+        at = end
+    }
+    scores
+}
+
+/// Takes the `n` tokens of this step through layer `l`. `past` tokens came before this step.
+fn Model.pass(mut m: Model, file: [u8], rows: [u8], l: u64, past: u64, n: u64) needs { Gpu, Maps, std.tasks.Tasks } fails { GpuError } {
+    let d = m.desk
+    let long = n > BATCH * GATHER
+    m.cache.passed = if !long { LAYERS } else { l }
+    m.cache.now += 1
+    for at in m.starts(n, SWEEP) { m.look(d.sweep(at), if l == RECALLS { rows[at * m.recall.table.each * 16..] } else { rows }, l, past + at, std.num.min(m.batch * SWEEP, n - at))? }
+    if m.tracing { m.note(d, n)? }
+    let soon: Vec<(u64, u64)> = []
+    // The card is busy with that now, which is the time to wait for the disk.
+    if long && l + 1 < LAYERS {
+        // A long text needs nearly all experts.
+        if l == 0 { m.expect(file, 1) }
+        // Programs may still use the layer before this one. In a very long conversation there may be no room for a third.
+        if m.cache.open >= (if m.cache.small == m.cache.slot { 3 } else { 6 }) * EXPERTS { m.bring(file, l + 1)? } else { soon = m.missing(l + 1) }
+        if l + 2 < LAYERS { for part in m.missing(l + 2) { soon.push(part) } }
+    } else if n > BATCH && l + 1 < LAYERS { m.expect(file, l + 1) }
+    if soon.is_empty() { m.experts(file, l, n)? } else {
+        // Asking the system to read holds a thread up while the disk has too much to do, 0.2 s for all experts of a layer. The card would run out of work.
+        scope {
+            let asking = fork { for (from, size) in soon { read_soon(file, from, size) } }
+            let went = try m.experts(file, l, n)
+            std.tasks.Task.join_ok(move asking)
+            went?
+        }
+    }
+    if n > FEW { Gpu.run("add_shares", (n * 32, 1), 256, [d.streams, d.sums, d.shares])? }
+    if m.tracing { m.note(d, n)? }
+}
+
+/// All layers but the first.
+fn Model.rest(mut m: Model, file: [u8], rows: [u8], past: u64, n: u64) needs { Gpu, Maps, std.tasks.Tasks } fails { GpuError } {
+    for l in 1..LAYERS { m.pass(file, rows, l, past, n)? }
+}
+
+/// Reads up to `LONG` sweeps of tokens and returns every token's score for being next.
+pub fn Model.step(mut m: Model, file: [u8], tokens: [u32]) -> Vec<f32> needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    m.settle()?
+    m.forward(file, tokens, false, false)?
+}
+
+/// Reads `token`, which was chosen after the last scores, and returns every token's score for being next. It gives the same as `step`, but
+/// guesses what comes after `token` and reads that too, as a few tokens at once take little longer than one.
+pub fn Model.next(mut m: Model, file: [u8], token: u32) -> Vec<f32> needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    let scores = m.reach(file, token, false)?
+    if scores.is_empty() { m.all_scores()? } else { scores }
+}
+
+/// As `next`, but only the best words, which takes much less time. `all_scores` gives the others, if these don't do.
+pub fn Model.next_few(mut m: Model, file: [u8], token: u32) -> Few needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    let _ = m.reach(file, token, true)?
+    let from = m.row * TOPS
+    if from + TOPS > m.tops.len() { return Few { words: [], scores: [], least: std.f32.INFINITY } }
+    Few.of(m.tops[from..from + TOPS])
+}
+
+/// Reads what `best_words` found for a token.
+fn Few.of(found: [f32]) -> Few {
+    let few = Few { words: [], scores: [], least: 0.0f32 - std.f32.INFINITY }
+    let part = found.len() / PARTS
+    for p in 0..PARTS {
+        // Too many were about as good.
+        if found[p * part + 1] < 0.0f32 { return Few { words: [], scores: [], least: std.f32.INFINITY } }
+        let worst = std.f32.INFINITY
+        for i in 0..part / 2 {
+            let score = found[p * part + i * 2]
+            few.words.push(found[p * part + i * 2 + 1].to_u32())
+            few.scores.push(score)
+            if score < worst { worst = score }
+        }
+        if worst > few.least { few.least = worst }
+    }
+    few
+}
+
+/// Every token's score for being next, after `next_few`.
+pub fn Model.all_scores(m: Model) -> Vec<f32> needs { Gpu } fails { GpuError } {
+    let scores: Vec<f32> = Vec.filled(VOCAB, 0.0f32)
+    Gpu.read_f32(mut scores, m.desk.logits + m.row * VOCAB * 4)?
+    scores
+}
+
+/// Has the scores after `token` on the card, for `row`. Returns them if they were read already.
+fn Model.reach(mut m: Model, file: [u8], token: u32, few: bool) -> Vec<f32> needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    if m.agreed < m.asked.len() && m.asked[m.agreed] == token {
+        m.past.push(token)
+        m.right += 1
+        // Its part of the average of the last 8 rounds or so.
+        m.gain += 0.125f32
+    } else {
+        m.settle()?
+        m.foresee(file, [token])
+        let all: Vec<u32> = [token]
+        let copied = if m.past.len() + FEW > m.context { [] } else { followed(m.past, token) }
+        if copied.len() > 0 {
+            for c in copied { all.push(c) }
+        } else if m.pause > 0 { m.pause -= 1 } else {
+            for g in m.guess(file, token)? { all.push(g) }
+            // One more was made than is checked, if that wasn't sure.
+            let made = std.num.min(all.len(), GUESSES)
+            m.score(0.0f32 - made.to_f32() * GUESS_COST - (all.len() - 1).to_f32() * CHECK_COST)
+        }
+        if all.len() == 1 {
+            m.row = 0
+            return m.forward(file, all, false, few)?
+        }
+        let before = m.past.len()
+        m.save(m.back)?
+        let _ = m.forward(file, all, true, few)?
+        m.past = m.past[..before + 1].to_vec()
+        m.guessed += all.len() - 1
+        m.asked = move all
+    }
+    // The scores after the others are still on the card. Those after a wrong guess never leave it.
+    m.row = m.agreed
+    m.agreed += 1
+    []
+}
+
+/// What followed the last place in the conversation that has the same `SAME` tokens as its end with `token`, if there is one.
+/// ponytail: looks through the whole conversation each time; remember the place while copying if that takes too long
+fn followed(p: [u32], token: u32) -> Vec<u32> {
+    let n = p.len()
+    if n < SAME { return [] }
+    let at = n - 1
+    while at >= SAME - 1 {
+        if p[at] == token {
+            let k: u64 = 1
+            while k < SAME && p[at - k] == p[n - k] { k += 1 }
+            if k == SAME { return p[at + 1..std.num.min(at + FEW, n)].to_vec() }
+        }
+        at -= 1
+    }
+    []
+}
+
+/// Takes in what a round of guessing cost, and stops it for a while if it doesn't pay.
+fn Model.score(mut m: Model, cost: f32) {
+    m.gain += (cost - m.gain) / 8.0f32
+    if m.gain < 0.0f32 {
+        m.pause = PAUSE
+        // Enough for a few more tries afterwards.
+        m.gain = 0.1f32
+    }
+}
+
+/// What the model remembers is as if only the tokens that were really chosen had been read.
+fn Model.settle(mut m: Model) needs { Gpu } fails { GpuError } {
+    if m.asked.is_empty() { return }
+    let (d, n) = (m.desk, m.agreed)
+    let past = m.past.len() - n
+    if n < m.asked.len() {
+        let from = m.back
+        for (at, size) in memories(m.layers, m.recall, m.last) {
+            Gpu.copy(at, from, size)?
+            from += size
+        }
+        // What was put into these memories is still there, so they take in the first `n` tokens again without the rest of the model.
+        for l in 0..LAYERS {
+            if m.layers[l].linear is .Some(a) { a.advance(d, a.raw, a.raw + FEW * 12288 * 4, n)? }
+            // Not more than it has places, or two groups write to the same one.
+            if m.layers[l].attention is .Some(a) { Gpu.run("tail", (std.num.min(n, 4), 1), 128, [a.index.tail, a.index.raw, past, n])? }
+        }
+        let r = m.recall
+        Gpu.run("recall", (32, 1), 256, [d.key, d.query, r.raw, r.taps.at, r.line, n])?
+    }
+    m.follow(d, past, n)?
+    m.asked.clear()
+    m.agreed = 0
+}
+
+/// Puts the rows of the word table for `tokens` on the desk, and their numbers there.
+fn Shelf.words(s: Shelf, file: [u8], d: Desk, tokens: [u32]) needs { Gpu, Maps } fails { GpuError } {
+    if tokens.len() > FEW { for t in tokens { read_soon(file, s.from + t.to_u64() * s.each, s.each) } }
+    let raw = std.bytes.Bytes.with_capacity(tokens.len() * s.each)
+    let order: Vec<u32> = Vec.with_capacity(tokens.len())
+    for t in tokens {
+        let from = s.from + t.to_u64() * s.each
+        raw.push_bytes(file[from..from + s.each])
+        order.push(order.len().to_u32())
+    }
+    Gpu.write(d.words, raw)?
+    Gpu.write_u32(d.ids, order)?
+}
+
+/// Makes `d.streams` for the layer that guesses, from the streams of `n` tokens and the tokens after them.
+fn Model.enter(m: Model, g: Drafter, d: Desk, streams: u64, ids: u64, n: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run("pick_${m.embed.kind}", (n, 1), 256, [d.read, d.words, ids, DIM, 1])?
+    level(d.value, d.read, g.token_norm, DIM, n)?
+    level(d.key, streams, g.stream_norm, DIM, n * 4)?
+    Gpu.run("beside", (n * 4, 1), 256, [d.query, d.value, d.key])?
+    multiply(d, d.streams, g.join, d.query, n * 4)?
+}
+
+/// Makes the layer that guesses remember the `n` tokens that were just read, whose streams are on the desk, except the last: that one
+/// waits in `last` for the token after it. The place before the first streams is free.
+fn Model.follow(m: Model, d: Desk, past: u64, n: u64) needs { Gpu } fails { GpuError } {
+    let .Some(g) = m.drafter else { return }
+    let .Some(a) = m.layers[LAYERS].attention else { return }
+    let first = if past == 0 { 1 } else { 0 }
+    Gpu.copy(d.streams - WIDE * 4, m.last, WIDE * 4)?
+    let at: u64 = first
+    let own: Desk = d
+    own.streams = d.let_in
+    while at < n {
+        let some = std.num.min(BATCH / 2, n - at)
+        m.enter(g, own, d.streams + at * WIDE * 4 - WIDE * 4, d.ids + at * 4, some)?
+        let _ = gather(own, m.layers[LAYERS].mixers[0], some, (0, 0, 0, 0))?
+        let _ = a.keep(own, m.cache.cells(LAYERS), past + at - 1, some, 0)?
+        at += some
+    }
+    Gpu.copy(m.last, d.streams + (n - 1) * WIDE * 4, WIDE * 4)?
+}
+
+/// Guesses the tokens after `token`, which was not read yet.
+fn Model.guess(mut m: Model, file: [u8], token: u32) -> Vec<u32> needs { Gpu, Maps } fails { GpuError } {
+    let (out, past, home): (Vec<u32>, u64, Desk) = ([], m.past.len(), m.desk)
+    let .Some(g) = m.drafter.clone() else { return out }
+    let .Some(a) = m.layers[LAYERS].attention.clone() else { return out }
+    if past == 0 || past + FEW > m.context { return out }
+    m.cache.hold(past + FEW)?
+    // The guesses may be wrong, so the layer forgets them afterwards.
+    let tail = m.back
+    Gpu.copy(tail, a.index.tail, 4 * 128 * 4)?
+    m.desk.streams = home.let_in
+    defer { m.desk = home }
+    let (d, streams, next) = (m.desk, m.last, token)
+    let common = m.output
+    common.rows = COMMON
+    while out.len() < GUESSES {
+        m.guessers.now += 1
+        m.embed.words(file, d, [next])?
+        m.enter(g, d, streams, d.ids, 1)?
+        let _ = gather(d, m.layers[LAYERS].mixers[0], 1, (0, 0, 0, 0))?
+        a.run(d, m.cache.cells(LAYERS), past - 1 + out.len(), 1, m.blocks, 0)?
+        Gpu.run("add_shares", (32, 1), 256, [d.streams, d.y, d.shares])?
+        m.experts(file, LAYERS, 1)?
+        let _ = gather(d, g.head, 1, (0, 0, 0, 0))?
+        multiply(d, d.logits, common, d.x, 1)?
+        m.stamp = m.stamp % 4294967295 + 1
+        Gpu.run("surest", (1, 1), 1024, [m.heard, d.logits, COMMON, m.stamp])?
+        let said: Vec<u64> = [0, 0]
+        Gpu.await(mut said, m.heard, m.stamp)?
+        if !(std.f32.from_bits((said[1] & 0xffffffff).to_u32()) >= SURE) { break }
+        next = (said[0] & 0xffffffff).to_u32()
+        out.push(next)
+        streams = d.streams
+        let more: Vec<u32> = [token]
+        for o in out { more.push(o) }
+        m.foresee(file, more)
+    }
+    Gpu.copy(a.index.tail, tail, 4 * 128 * 4)?
+    out
+}
+
+/// Reads tokens and returns the scores after the last one. For `every` one of a few they stay on the card, for `next`, and `settle` has to follow.
+/// If `few`, only the best words come back, in `tops`, and nothing is returned.
+fn Model.forward(mut m: Model, file: [u8], tokens: [u32], every: bool, few: bool) -> Vec<f32> needs { Gpu, Maps, std.tasks.Tasks } fails { ModelError, GpuError } {
+    let (n, past) = (tokens.len(), m.past.len())
+    if n == 0 || n > m.batch * SWEEP * LONG || past + n > m.context { fail ModelError { why: "the context is full (${past + n} tokens; ${m.context} fit)" } }
+    for t in tokens {
+        if t.to_u64() >= VOCAB { fail ModelError { why: "there is no token $t" } }
+        m.past.push(t)
+    }
+    m.cache.hold(past + n)?
+    m.cache.writing = n <= FEW
+    let home = m.desk
+    // The desk for writing is small. A bigger one takes the places of experts for a while.
+    if n > FEW {
+        let (_, size) = Desk.lay(0, n)
+        let (desk, _) = Desk.lay(m.cache.lend(size)?, n)
+        m.desk = desk
+    }
+    m.desk.saving = every
+    defer { m.desk = home }
+    let d = m.desk
+    m.embed.words(file, d, tokens)?
+    Gpu.run("pick_${m.embed.kind}", (n, 1), 256, [d.streams, d.words, d.ids, DIM, 4])?
+    if n <= FEW {
+        // The card works on layer 0, which needs no rows, while they are gathered.
+        m.pass(file, [], 0, past, n)?
+        let rows = m.recall.fetch(file, m.past, n)
+        for l in 1..LAYERS { m.pass(file, rows, l, past, n)? }
+    } else {
+        // Another thread reads the rows, which nothing after layer 0 can do without, with copies of what it needs, as the model changes meanwhile.
+        // Letting the first tokens run ahead of the others gained no time, and the answer depended on how far they got.
+        let (recall, line) = (m.recall.clone(), m.past.clone())
+        let (coming, ahead, ahead_line) = (std.mem.take(mut m.coming), std.mem.take(mut m.ahead), std.mem.take(mut m.ahead_line))
+        let rows: Vec<u8> = if ahead.len() == n * 16 * recall.table.each && ahead_line == line {
+            m.pass(file, [], 0, past, n)?
+            move ahead
+        } else {
+            scope {
+                let reading = fork { recall.fetch(file, line, n) }
+                let went = try m.pass(file, [], 0, past, n)
+                let found = std.tasks.Task.join_ok(move reading)
+                went?
+                found
+            }
+        }
+        if coming.is_empty() { m.rest(file, rows, past, n)? } else {
+            let next = line.clone()
+            for t in coming { next.push(t) }
+            m.ahead = scope {
+                let reading = fork { recall.fetch(file, next, coming.len()) }
+                let went = try m.rest(file, rows, past, n)
+                let found = std.tasks.Task.join_ok(move reading)
+                went?
+                found
+            }
+            m.ahead_line = move next
+        }
+    }
+    m.cache.open = m.cache.room
+    let last = (n - 1) / m.batch * m.batch
+    let end = d.sweep(last)
+    let _ = gather(end, m.head, n - last, (0, 0, 0, 0))?
+    let wanted = if every { n } else { 1 }
+    multiply(d, d.logits, m.output, d.x + (n - last - wanted) * DIM * 4, wanted)?
+    m.tops = if few { Vec.filled(wanted * TOPS, 0.0f32) } else { [] }
+    if few {
+        Gpu.run("best_words", (PARTS, wanted), 512, [d.best, d.logits])?
+        Gpu.read_f32(mut m.tops, d.best)?
+    }
+    if every { return [] }
+    let scores: Vec<f32> = if few { [] } else { Vec.filled(VOCAB, 0.0f32) }
+    if !few { Gpu.read_f32(mut scores, d.logits)? }
+    m.follow(d, past, n)?
+    scores
+}

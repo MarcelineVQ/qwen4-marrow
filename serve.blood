@@ -1,0 +1,583 @@
+/// A server that other programs talk to like to OpenAI's, with a list of models to choose from. One model at a time is on the card: a request
+/// that names another one changes it, and after a while without requests the card is given back.
+///
+/// One thread takes requests and answers at once what it can. This one has the card and takes the others in turn.
+namespace qwen4
+
+const HEAD_ROOM: u64 = 65536
+const BODY_ROOM: u64 = 33554432
+
+/// A model that can be chosen: a section of the list, `[name]`, with `model = PATH` and settings like those of the command line without the dashes.
+/// `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
+pub struct Preset { pub name: str, pub path: str, pub bits: u64, settings: Vec<(str, str)> }
+
+/// The models of a TOML list, in its order.
+pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
+    let list = toml.parse(text) catch { toml.Error { line, msg, .. } => fail ModelError { why: "line $line of the list: $msg" } }
+    let .Table(models) = list else { fail ModelError { why: "the list has no models" } }
+    let all: Vec<Preset> = []
+    for m in models {
+        let .Table(entries) = m.value else { fail ModelError { why: "${m.key} in the list is outside of a [name]" } }
+        let (path, bits, settings): (str, u64, Vec<(str, str)>) = ("", 8, [])
+        for e in entries {
+            if e.key == "model" && e.value is .Str(p) {
+                path = p.clone()
+                continue
+            }
+            if e.key == "conversation-bits" && e.value is .Int(n) && (n == 8 || n == 16) {
+                bits = n.to_u64()
+                continue
+            }
+            let value = match e.value { .Int(n) => "$n", .Float(x) => "$x", _ => "" }
+            let taste = Taste { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 0 }
+            if !taste.set("--${e.key}", value) { fail ModelError { why: "[${m.key}] has an unknown setting or a value that doesn't fit: ${e.key}" } }
+            settings.push(("--${e.key}", value))
+        }
+        if path.is_empty() { fail ModelError { why: "[${m.key}] has no model" } }
+        all.push(Preset { name: m.key.clone(), path, bits, settings })
+    }
+    if all.is_empty() { fail ModelError { why: "the list has no models" } }
+    all
+}
+
+/// What the thread at the door may tell without asking. `model` is a number in the list.
+struct Status { model: u64, state: str, busy: bool }
+
+@derive(Copy)
+enum Wish { Answer, Prompt, Load, Unload }
+
+/// A request that needs the card. Whoever takes it closes `socket`.
+struct Job { socket: i32, wish: Wish, model: u64, body: Vec<u8> }
+
+struct Request { method: str, path: str, body: Vec<u8> }
+
+struct Refused { code: u64, why: str }
+
+fn quoted(s: str) -> str { std.json.encode<str>(s) }
+
+fn error_json(code: u64, why: str) -> str {
+    let kind = if code >= 500 { "server_error" } else { "invalid_request_error" }
+    "{\"error\":{\"code\":$code,\"message\":${quoted(why)},\"type\":\"$kind\"}}"
+}
+
+/// Answers with JSON. Whoever asked may be gone, which changes nothing here.
+fn reply(fd: std.os.Fd, code: u64, json: str) needs { std.sys.Net } {
+    let name = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 413 => "Content Too Large", 503 => "Service Unavailable", _ => "Error" }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 $code $name\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json"))
+}
+
+/// Waits a second at most for more, as programs that ask are on this computer.
+fn more(fd: std.os.Fd, mut got: std.bytes.Bytes) needs { std.sys.Net, Maps } fails { Refused } {
+    if !ready(fd.borrow().raw_fd(), 1, 1000) { fail Refused { code: 400, why: "the request took too long" } }
+    let n = std.sys.Net.recv_upto(fd, mut got, 1048576) catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { fail Refused { code: 400, why: "the request is not complete" } }
+}
+
+fn receive(fd: std.os.Fd) -> Request needs { std.sys.Net, Maps } fails { Refused } {
+    let got = std.bytes.Bytes.new()
+    let (end, seen): (u64, u64) = (0, 0)
+    while end == 0 {
+        more(fd, mut got)?
+        while end == 0 && seen + 4 <= got.len() {
+            if got.view_of()[seen] == 13 && got.view_of()[seen + 1] == 10 && got.view_of()[seen + 2] == 13 && got.view_of()[seen + 3] == 10 { end = seen + 4 }
+            seen += 1
+        }
+        if end == 0 && got.len() > HEAD_ROOM { fail Refused { code: 413, why: "the request's head is too long" } }
+    }
+    let head = std.text.from_utf8_slice(got.view_of()[..end]) catch { std.Malformed { .. } => fail Refused { code: 400, why: "the request's head is not text" } }
+    let lines = head.lines()
+    let words = lines[0].trim().split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { fail Refused { code: 400, why: "this is not HTTP/1.1" } }
+    let size: u64 = 0
+    for line in lines[1..] {
+        let .Ok(colon) = (try line.find(":")) else { continue }
+        let key = std.text.ascii_lower_str(line[..colon].clone())
+        let value = line[colon + 1..].trim().clone()
+        if key == "content-length" { size = std.num.parse_u64(value) catch { _ => fail Refused { code: 400, why: "the request's length is not a number" } } }
+        if key == "transfer-encoding" { fail Refused { code: 400, why: "a request must say its length" } }
+        if key == "expect" { let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")) }
+    }
+    if size > BODY_ROOM { fail Refused { code: 413, why: "the request is too long" } }
+    while got.len() < end + size { more(fd, mut got)? }
+    Request { method: words[0].clone(), path: words[1].clone(), body: got.view_of()[end..end + size].to_vec() }
+}
+
+/// The number of the model that a request names. Without a name it is the one that is loaded, or else the first.
+fn which(all: [Preset], body: [u8], loaded: u64) -> u64 fails { Refused } {
+    let name = try { std.json.Cursor.new(body).opt_str("model")? } catch { std.json.Bad => fail Refused { code: 400, why: "the request is not valid JSON" } }
+    let .Some(name) = name else { return if loaded < all.len() { loaded } else { 0 } }
+    for i in 0..all.len() { if all[i].name == name { return i } }
+    fail Refused { code: 404, why: "there is no model $name" }
+}
+
+fn models_json(all: [Preset], s: Status) -> str {
+    let out = "{\"object\":\"list\",\"data\":["
+    for i in 0..all.len() {
+        out.push("${if i > 0 { "," } else { "" }}{\"id\":${quoted(all[i].name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen4-marrow\",\"path\":${quoted(all[i].path)},\"meta\":{\"n_ctx\":$CONTEXT},\"status\":{\"value\":\"${if i == s.model { s.state } else { "unloaded" }}\"}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Answers a request, or returns what it asks of the card.
+fn greet(fd: std.os.Fd, all: [Preset], status: std.sync.Mutex<Status>) -> Option<(Wish, u64, Vec<u8>)> needs { std.sys.Net, Maps } fails { Refused } {
+    let r = receive(fd)?
+    let path = r.path.split("?")[0].clone()
+    let now = status.with { mut s => Status { model: s.model, state: s.state.clone(), busy: s.busy } }
+    if r.method == "GET" {
+        match path {
+            "/health" | "/v1/health" => reply(fd, 200, "{\"status\":\"ok\"}")
+            "/models" | "/v1/models" => reply(fd, 200, models_json(all, now))
+            "/slots" => reply(fd, 200, "[{\"id\":0,\"n_ctx\":$CONTEXT,\"is_processing\":${now.busy}}]")
+            _ => fail Refused { code: 404, why: "there is no $path" }
+        }
+        return .None
+    }
+    let wish: Wish = match "${r.method} $path" {
+        "POST /v1/chat/completions" | "POST /chat/completions" => .Answer
+        "POST /apply-template" => .Prompt
+        "POST /models/load" => .Load
+        "POST /models/unload" => .Unload
+        _ => fail Refused { code: 404, why: "there is no ${r.method} $path" }
+    }
+    let model = which(all, r.body, now.model)?
+    .Some((wish, model, r.body))
+}
+
+/// The thread at the door.
+fn door(listener: std.os.Fd, all: [Preset], status: std.sync.Mutex<Status>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock, Maps } {
+    while !jobs.is_closed() {
+        let .Ok(fd) = (try std.sys.Net.accept(listener)) else {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        let asked = greet(fd, all, status) catch {
+            Refused { code, why } => {
+                reply(fd, code, error_json(code, why))
+                .None
+            }
+        }
+        if asked is .Some((wish, model, body)) {
+            let _ = jobs.send(Job { socket: std.os.into_raw(move fd), wish, model, body })
+        } else { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+/// How an answer goes out: piece by piece, or all of it at the end.
+struct Voice { stream: bool, name: str, id: str, created: i64, gone: bool }
+
+fn Voice.send(mut v: Voice, fd: std.os.Fd, text: str) needs { std.sys.Net } { if !(try std.sys.Net.send(fd, std.bytes.of_str(text))).is_ok() { v.gone = true } }
+
+/// `choices` and what follows, in the frame that every piece has.
+fn Voice.frame(v: Voice, rest: str) -> str {
+    "{\"id\":\"${v.id}\",\"object\":\"chat.completion${if v.stream { ".chunk" } else { "" }}\",\"created\":${v.created},\"model\":${quoted(v.name)},$rest}"
+}
+
+fn Voice.piece(mut v: Voice, fd: std.os.Fd, delta: str, finish: str) needs { std.sys.Net } {
+    if v.stream { v.send(fd, "data: ${v.frame("\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]")}\n\n") }
+}
+
+/// How many bytes at the start are whole characters.
+fn whole(bytes: [u8]) -> u64 {
+    let i = bytes.len()
+    while i > 0 && bytes.len() - i < 4 {
+        i -= 1
+        let b = bytes[i]
+        if b < 128 { return bytes.len() }
+        if b >= 192 { return if bytes.len() - i >= (if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }) { bytes.len() } else { i } }
+    }
+    bytes.len()
+}
+
+@derive(Copy)
+enum Part { Thought, Text, Call }
+
+/// What came out so far. The calls are called `id` and their number.
+struct Heard { part: Part, id: str, bytes: std.bytes.Bytes, thought: str, text: str, calls: Vec<str> }
+
+fn Heard.new(move id: str, thinks: bool) -> Heard { Heard { part: if thinks { .Thought } else { .Text }, id, bytes: std.bytes.Bytes.new(), thought: "", text: "", calls: [] } }
+
+/// Takes the whole characters out of the bytes and returns what to send, if anything. Space before the first word is left out.
+fn Heard.pass_on(mut h: Heard, all: bool) -> str {
+    let n = if all { h.bytes.len() } else { whole(h.bytes.view_of()) }
+    if n == 0 { return "" }
+    let new = std.text.from_utf8_lossy(h.bytes.view_of()[..n])
+    let rest = h.bytes.view_of()[n..].to_vec()
+    h.bytes.clear()
+    h.bytes.push_bytes(rest)
+    let thinking = h.part is .Thought
+    if (if thinking { h.thought } else { h.text }).is_empty() { new = new.trim_start().clone() }
+    if new.is_empty() { return "" }
+    if thinking { h.thought.push(new) } else { h.text.push(new) }
+    "{\"${if thinking { "reasoning_content" } else { "content" }}\":${quoted(new)}}"
+}
+
+/// Takes the next token of an answer and returns what to send, if anything.
+fn Heard.hear(mut h: Heard, t: Tokenizer, marks: Marks, file: [u8], body: std.json.Cursor, token: u32) -> str {
+    if token == marks.think || token == marks.thought || (token == marks.call && !(h.part is .Call)) {
+        let last = h.pass_on(true)
+        h.part = if token == marks.think { .Thought } else if token == marks.call { .Call } else { .Text }
+        return last
+    }
+    if token == marks.called && h.part is .Call {
+        let text = std.text.from_utf8_lossy(h.bytes.view_of())
+        h.bytes.clear()
+        h.part = .Text
+        if (read_call(body, text) ?? .None) is .Some((name, arguments)) {
+            let call = "\"id\":\"${h.id}_${h.calls.len()}\",\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(arguments)}}"
+            let piece = "{\"tool_calls\":[{\"index\":${h.calls.len()},$call}]}"
+            h.calls.push("{$call}")
+            return piece
+        }
+        h.bytes.push_str("<tool_call>$text</tool_call>")
+        return h.pass_on(true)
+    }
+    t.decode(file, token, mut h.bytes)
+    if h.part is .Call { "" } else { h.pass_on(false) }
+}
+
+/// The answer as a message.
+fn Heard.message(h: Heard) -> str {
+    let thought = if h.thought.is_empty() { "" } else { ",\"reasoning_content\":${quoted(h.thought)}" }
+    let calls = if h.calls.is_empty() { "" } else { ",\"tool_calls\":[${std.text.join(h.calls, ",")}]" }
+    "{\"role\":\"assistant\",\"content\":${quoted(h.text)}$thought$calls}"
+}
+
+/// How an answer looks in the next request, from the tokens that the model wrote after `<think>`. `None` if it was cut off.
+fn sent_back(t: Tokenizer, marks: Marks, file: [u8], body: std.json.Cursor, wrote: [u32]) -> Option<Vec<u32>> {
+    let h = Heard.new(move "", true)
+    for token in wrote { let _ = h.hear(t, marks, file, body, token) }
+    if !(h.part is .Text) { return .None }
+    let _ = h.pass_on(true)
+    let p = Page { tokens: [], text: "" }
+    write_answer(t, marks, std.json.Cursor.new(std.bytes.of_str(h.message())), true, mut p) catch { _ => return .None }
+    t.plain(p.text, mut p.tokens)
+    .Some(p.tokens)
+}
+
+fn find_mark(tokens: [u32], from: u64, mark: u32) -> u64 {
+    let i = from
+    while i < tokens.len() && tokens[i] != mark { i += 1 }
+    i
+}
+
+/// `prompt`, but with each answer in it as the model wrote it in `past`. The model often splits text into other tokens than the tokenizer, and
+/// JSON goes through the client, so a prompt written from the messages can differ though nothing in them does. Then all from there on, or the
+/// whole conversation, would be read again. Stops at the first real difference.
+fn in_own_words(t: Tokenizer, marks: Marks, file: [u8], body: std.json.Cursor, prompt: [u32], past: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(prompt.len())
+    let (i, j): (u64, u64) = (0, 0)
+    loop {
+        let same = alike(prompt[i..], past[j..])
+        let (at, k) = (i + same, j + same)
+        if at == prompt.len() || k == past.len() { break }
+        // The start of the answer that both are in.
+        let from = k
+        while from > j && past[from - 1] != marks.think && past[from - 1] != marks.end { from -= 1 }
+        if from == j || past[from - 1] != marks.think { break }
+        let start = i + from - j
+        let (end, past_end) = (find_mark(prompt, start, marks.end), find_mark(past, from, marks.end))
+        let .Some(sent) = sent_back(t, marks, file, body, past[from..past_end]) else { break }
+        if end == prompt.len() || sent != prompt[start..end].to_vec() { break }
+        for token in prompt[i..start] { out.push(token) }
+        for token in past[from..past_end] { out.push(token) }
+        i = end
+        j = past_end
+    }
+    for token in prompt[i..] { out.push(token) }
+    out
+}
+
+fn json_number(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    .Some(std.text.from_utf8_slice(v.raw()?) ?? "")
+}
+
+/// The settings of the list, changed by those of the request, and how many tokens the answer may have.
+fn settings(file: [u8], p: Preset, body: std.json.Cursor, seed: u64) -> (Taste, u64) fails { std.json.Bad, BadRequest } {
+    let taste = Taste.of(file, seed)
+    for (key, value) in p.settings { let _ = taste.set(key, value) }
+    for key in ["temperature", "top_k", "top_p", "presence_penalty", "seed"] {
+        let .Some(value) = json_number(body, key)? else { continue }
+        // Other servers take these for "all tokens" and "any seed".
+        if value.starts_with("-") && key == "seed" { continue }
+        if key == "top_k" && (value.starts_with("-") || value == "0") { value = "1000" }
+        if !taste.set("--${key.replace("_", "-")}", value) { fail BadRequest { why: "$key can't be $value" } }
+    }
+    if body.opt_field("stop")? is .Some(s) { if s.kind()? != .Array || s.raw()?.len() > 2 { fail BadRequest { why: "this server can't stop at given texts" } } }
+    if body.opt_field("response_format")? is .Some(f) { if f.str_or("type", "text")? != "text" { fail BadRequest { why: "this server can't promise a format of the answer" } } }
+    let most = body.opt_u64("max_completion_tokens")? ?? (body.opt_u64("max_tokens")? ?? CONTEXT)
+    (taste, most)
+}
+
+/// Does a small part of saving the conversation. False if there is nothing left to do, or it isn't possible.
+fn save(mut talks: Talks, m: Model, now: bool) -> bool needs { Gpu, Maps, Pages, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { GpuError } {
+    talks.step(m.past[..m.kept], now) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("could not save a conversation in $path")
+            false
+        },
+        _ => ?,
+    }
+}
+
+/// Answers one request. Fails only if the model can't go on.
+fn answer(mut m: Model, mut talks: Talks, file: [u8], t: Tokenizer, marks: Marks, p: Preset, job: Job, fd: std.os.Fd) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ModelError, GpuError } {
+    let body = std.json.Cursor.new(job.body)
+    let start = std.sys.Clock.now()
+    let asked = try {
+        let (prompt, thinks) = write_prompt(t, marks, body)?
+        let (taste, most) = settings(file, p, body, start)?
+        let usage = if body.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
+        (prompt, thinks, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?)
+    } catch {
+        BadRequest { why } => {
+            reply(fd, 400, error_json(400, why))
+            return
+        }
+        std.Malformed { .. } => {
+            reply(fd, 400, error_json(400, "the request is not text"))
+            return
+        }
+        std.json.Bad => {
+            reply(fd, 400, error_json(400, "the request is not valid JSON, or a field has another type than expected"))
+            return
+        }
+    }
+    let (prompt, thinks, taste, most, stream, usage, remembers) = asked
+    if job.wish is .Prompt {
+        let (text, ids) = (std.bytes.Bytes.new(), "")
+        for i in prompt {
+            t.decode(file, i, mut text)
+            ids.push(if ids.is_empty() { "$i" } else { ",$i" })
+        }
+        reply(fd, 200, "{\"prompt\":${quoted(std.text.from_utf8_lossy(text.view_of()))},\"tokens\":[$ids]}")
+        return
+    }
+    if remembers {
+        // The conversation that is on the card or on disk, whichever has more of this one.
+        let (plain, most) = (prompt.clone(), 0u64)
+        for i in 0..=talks.all.len() {
+            let past = if i == 0 { m.past.clone() } else { talks.all[i - 1].tokens.clone() }
+            let own = in_own_words(t, marks, file, body, plain, past)
+            let same = alike(own, past)
+            if same > most {
+                most = same
+                prompt = move own
+            }
+        }
+    }
+    if prompt.len() >= m.context {
+        // Programs know these words from llama.cpp, and make the conversation shorter.
+        reply(fd, 400, "{\"error\":{\"code\":400,\"message\":\"request (${prompt.len()} tokens) exceeds the available context size (${m.context} tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":${prompt.len()},\"n_ctx\":${m.context}}}")
+        return
+    }
+    let v = Voice { stream, name: p.name.clone(), id: "chatcmpl-$start", created: std.sys.Clock.wall().ns / 1000000000, gone: false }
+    if stream { v.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n") }
+    v.piece(fd, "{\"role\":\"assistant\",\"content\":\"\"}", "null")
+    // `cache_prompt` false has everything read again, as in llama.cpp.
+    {
+        try { if remembers { talks.bring(mut m, prompt)? } else { talks.finish(m)? } } catch {
+            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("${p.name}: could not save or load a conversation in $path"),
+            _ => ?,
+        }
+    }
+    if !remembers { m.forget()? }
+    let known = m.resume(prompt)?
+    // The next request usually starts with this whole prompt, but often not with the answer exactly as it was written. All but the last token,
+    // so that the same request can come again.
+    let at = known
+    while at + 1 < prompt.len() {
+        // A step of a long prompt takes half a minute. What was read stays, for when the same prompt comes again.
+        if ready(fd.borrow().raw_fd(), 0x2000, 0) {
+            std.sys.Stdio.eprintln("${p.name}: read ${at - known} of ${prompt.len() - known} tokens, then nobody listened any more")
+            return
+        }
+        let end = std.num.min(at + STEP, prompt.len() - 1)
+        m.coming = prompt[end..std.num.max(end, std.num.min(end + STEP, prompt.len() - 1))].to_vec()
+        let _ = m.read(file, prompt[at..end])?
+        at = end
+        // Not saved to the disk before all is read, as the card would wait for that: about 7% of a long read. Only a crash loses it.
+        if remembers && at + 1 < prompt.len() {
+            m.keep()?
+            talks.stop(prompt[..at])?
+        }
+    }
+    m.keep()?
+    let scores = m.read(file, prompt[prompt.len() - 1..])?
+    let (from, count, finish) = (std.sys.Clock.now(), 0u64, "length")
+    let (guessed, right, brought) = (m.guessed, m.right, m.cache.misses)
+    let (dice, used) = (std.rand.seeded(taste.seed), Set.new<u32>())
+    let h = Heard.new(move "call_$start", thinks)
+    let (few, unsure) = (Few { words: [], scores: [], least: 0.0f32 }, 0u64)
+    while count < most && !v.gone && !ready(fd.borrow().raw_fd(), 0x2000, 0) {
+        let draw = dice.range_f64(0.0, 1.0)
+        let sure: Option<u64> = if count == 0 { .None } else { taste.choose_few(few, used, draw) }
+        let token = if sure is .Some(s) { s.to_u32() } else {
+            if count > 0 {
+                scores = m.all_scores()?
+                unsure += 1
+            }
+            taste.hold_back(mut scores, used)
+            taste.choose(scores, draw).to_u32()
+        }
+        count += 1
+        if token == marks.end || token == marks.stop {
+            finish = if h.calls.is_empty() { "stop" } else { "tool_calls" }
+            break
+        }
+        let _ = used.insert(token)
+        let piece = h.hear(t, marks, file, body, token)
+        if !piece.is_empty() { v.piece(fd, piece, "null") }
+        if m.past.len() == m.context || count == most { break }
+        few = m.next_few(file, token)?
+    }
+    if h.part is .Call {
+        // It was cut off, so nobody can carry it out.
+        let text = std.text.from_utf8_lossy(h.bytes.view_of())
+        h.bytes.clear()
+        h.bytes.push_str("<tool_call>$text")
+        h.part = .Text
+    }
+    let piece = h.pass_on(true)
+    if !piece.is_empty() { v.piece(fd, piece, "null") }
+    let (read_ms, write_ms) = ((from - start).to_f64() / 1.0e6, std.num.max((std.sys.Clock.now() - from).to_f64() / 1.0e6, 0.001))
+    let speed = std.f64.round(count.to_f64() * 10000.0 / write_ms) / 10.0
+    let numbers = "\"usage\":{\"prompt_tokens\":${prompt.len()},\"completion_tokens\":$count,\"total_tokens\":${prompt.len() + count},\"prompt_tokens_details\":{\"cached_tokens\":$known}},\"timings\":{\"cache_n\":$known,\"prompt_n\":${prompt.len() - known},\"prompt_ms\":$read_ms,\"predicted_n\":$count,\"predicted_ms\":$write_ms,\"predicted_per_second\":$speed}"
+    if stream {
+        v.piece(fd, "{}", "\"$finish\"")
+        if usage { v.send(fd, "data: ${v.frame("\"choices\":[],$numbers")}\n\n") }
+        v.send(fd, "data: [DONE]\n\n")
+    } else {
+        reply(fd, 200, v.frame("\"choices\":[{\"index\":0,\"message\":${h.message()},\"finish_reason\":\"$finish\"}],$numbers"))
+    }
+    std.sys.Stdio.eprintln("${p.name}: read ${prompt.len() - known} tokens in ${read_ms.to_u64()} ms and knew $known, wrote $count at $speed a second (${m.right - right} of ${m.guessed - guessed} guesses right, ${m.cache.misses - brought} experts brought, all scores needed $unsure times)${if v.gone { ", and nobody listened any more" } else { "" }}")
+}
+
+/// Nanoseconds without a request after which a conversation is saved.
+const QUIET: u64 = 3000000000
+
+/// Has one model on the card until another one is wanted, or nobody wants anything for `idle` seconds. `next` is the request to start with, and
+/// afterwards the one that is still to be done, if there is one.
+fn host(p: Preset, programs_file: str, idle: u64, folder_talks: str, status: std.sync.Mutex<Status>, jobs: std.sync.Channel<Job>, mut next: Option<Job>) needs { Maps, Pages, CudaSys, std.mem.Arena, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ModelError, GpuError, JoinError, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let start = std.sys.Clock.now()
+    must_exist(p.path, "model")?
+    let map = open(p.path, "${std.sys.temp_dir()}/qwen4-header-$start")?
+    defer { let _ = try map.close() }
+    let file = map.view_of()
+    let info = gguf.inspect(file, file.len())
+    if !info.is_ok() { fail JoinError { why: "${p.path} is not a GGUF model" } }
+    let t = Tokenizer.load(file)?
+    let marks = Marks.of(t)?
+    let card = Card.open(std.sys.Fs.read(if p.bits == 16 { programs_file.replace(".fatbin", "-16.fatbin") } else { programs_file.clone() })?, programs())?
+    provide { Cuda(card) } {
+        let m = Model.load(file, info, p.bits)?
+        let folder = "${std.sys.Env.var("HOME") ?? "."}/.cache/qwen4-marrow"
+        let before: Vec<u8> = try { std.sys.Fs.read("$folder/experts")? } catch { std.sys.IoError { .. } => [] }
+        m.remember(before)
+        let talks = Talks.open(folder_talks, number_of(p.name, file) + p.bits - 8, m.shape())?
+        // Whatever ends this, the conversation is there for the next time.
+        defer { talks.finish(m) catch { GpuError { .. } => {}, std.sys.IoError { .. } => {} } }
+        std.sys.Stdio.eprintln("${p.name}: loaded in ${(std.sys.Clock.now() - start) / 1000000} ms")
+        status.with { mut s => s.state = "loaded" }
+        let mine = (next ?? return).model
+        loop {
+            if next is .None {
+                // Until someone asks for something, the experts that are used most are brought to the card.
+                while next is .None && m.warm(file)? { if jobs.try_recv() is .Ok(j) { next = .Some(j) } }
+                // After some quiet, what is new in a long conversation is saved, a piece at a time.
+                if next is .None { if jobs.recv_timeout(QUIET) is .Ok(j) { next = .Some(j) } }
+                while next is .None && save(mut talks, m, false)? { if jobs.try_recv() is .Ok(j) { next = .Some(j) } }
+                if next is .None { if jobs.recv_timeout(idle * 1000000000) is .Ok(j) { next = .Some(j) } }
+            }
+            let .Some(asked) = next else {
+                std.sys.Stdio.eprintln("${p.name}: unloaded after $idle seconds without requests")
+                return
+            }
+            if asked.model != mine || asked.wish is .Unload { return }
+            let job = asked.clone()
+            next = .None
+            let fd = std.os.from_raw(job.socket)
+            defer std.sys.Net.close_quiet(move fd)
+            if job.wish is .Load {
+                reply(fd, 200, "{\"success\":true}")
+                continue
+            }
+            status.with { mut s => s.busy = true }
+            let why = try {
+                answer(mut m, mut talks, file, t, marks, p, job, fd)?
+                ""
+            } catch {
+                ModelError { why } => why
+                GpuError { why } => why
+            }
+            status.with { mut s => s.busy = false }
+            if !why.is_empty() { fail ModelError { why } }
+            // Only a help for the next start, so it goes on without it.
+            let _ = try {
+                std.sys.Fs.make_dir_all(folder)?
+                std.sys.Fs.write("$folder/experts", m.habits())?
+            }
+        }
+    }
+}
+
+/// Serves the models of a list on this computer only.
+pub fn serve(list_file: str, programs_file: str, port: u16, idle: u64, talks: str) needs { Maps, Pages, CudaSys, std.mem.Arena, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ModelError, std.sys.IoError, std.Malformed } {
+    let all = presets(std.sys.Fs.read_text(list_file)?)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let status = std.sync.Mutex.new(Status { model: all.len(), state: "unloaded", busy: false })
+    defer { let _ = std.sync.Mutex.into_inner(move status) }
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    for p in all {
+        must_exist(p.path, "model") catch {
+            ModelError { why } => std.sys.Stdio.eprintln("${p.name}: $why. Its path is in $list_file"),
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("${p.name}: can't look for ${p.path}"),
+        }
+    }
+    std.sys.Stdio.eprintln("${all.len()} ${if all.len() == 1 { "model" } else { "models" }} on http://127.0.0.1:$port/v1")
+    scope {
+        let waiting = fork { door(listener, all, status, jobs) }
+        let next: Option<Job> = .None
+        loop {
+            if next is .None { next = .Some(jobs.recv() ?? break) }
+            let .Some(asked) = next else { continue }
+            let job = Job { body: [], ..asked }
+            if job.wish is .Unload {
+                // Nothing is on the card here.
+                next = .None
+                let fd = std.os.from_raw(job.socket)
+                reply(fd, 200, "{\"success\":true}")
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            status.with { mut s => s = Status { model: job.model, state: "loading", busy: false } }
+            let why = try {
+                host(all[job.model], programs_file, idle, talks, status, jobs, mut next)?
+                ""
+            } catch {
+                ModelError { why } => why
+                GpuError { why } => why
+                JoinError { why } => why
+                std.sys.IoError { .. } => "could not read a file of the model"
+                std.os.Errno { .. } => "could not map the model"
+                std.Malformed { .. } => "the model has text that is not valid"
+            }
+            Card.leave()
+            status.with { mut s => s = Status { model: all.len(), state: "unloaded", busy: false } }
+            if !why.is_empty() {
+                std.sys.Stdio.eprintln("${all[job.model].name}: $why")
+                if next is .Some(left) {
+                    let (socket, model) = (left.socket, left.model)
+                    next = .None
+                    let fd = std.os.from_raw(socket)
+                    reply(fd, 503, error_json(503, "the model ${all[model].name} can't be used: $why"))
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move waiting)
+    }
+}

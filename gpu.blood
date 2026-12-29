@@ -1,0 +1,32 @@
+/// What the engine needs of a graphics card. The model only uses this, so a card can be reached in another way (Vulkan, or programs made
+/// by Blood) with another `layer`, and nothing else changes.
+namespace qwen4
+
+pub struct GpuError { pub why: str }
+
+pub service Gpu {
+    /// Bytes of the card's memory that are free.
+    fn free() -> u64 fails { GpuError };
+    /// Memory on the card, all zero.
+    fn reserve(bytes: u64) -> u64 fails { GpuError };
+    /// Memory of this computer that programs can write to while they run, for `await`.
+    fn reserve_here(bytes: u64) -> u64 fails { GpuError };
+    /// Waits until each number at `at`, which is in such memory, has `stamp` as its upper half. The programs go on meanwhile.
+    fn await(mut d: [u64], at: u64, stamp: u64) -> () fails { GpuError };
+    fn clear(at: u64, bytes: u64) -> () fails { GpuError };
+    /// From one place on the card to another.
+    fn copy(to: u64, from: u64, bytes: u64) -> () fails { GpuError };
+    fn write(at: u64, d: [u8]) -> () fails { GpuError };
+    /// The same, but while programs run, which must not use that memory. Those that are started later wait for it.
+    fn write_beside(at: u64, d: [u8]) -> () fails { GpuError };
+    fn write_u32(at: u64, d: [u32]) -> () fails { GpuError };
+    fn write_u64(at: u64, d: [u64]) -> () fails { GpuError };
+    /// These wait until every program that was started is done.
+    fn read(mut d: [u8], at: u64) -> () fails { GpuError };
+    fn read_f32(mut d: [f32], at: u64) -> () fails { GpuError };
+    fn read_u32(mut d: [u32], at: u64) -> () fails { GpuError };
+    /// Starts a program in `groups` groups of `threads` threads. It takes at most 16 numbers.
+    fn run(name: str, groups: (u64, u64), threads: u64, args: [u64]) -> () fails { GpuError };
+    /// The same, but after what was written beside, and beside the programs that run. Those that are started later wait for it.
+    fn run_beside(name: str, groups: (u64, u64), threads: u64, args: [u64]) -> () fails { GpuError };
+}

@@ -1,0 +1,134 @@
+namespace qwen4
+
+test "a request names its model" {
+    let all = presets("[A]\nmodel = '/a'\n[B]\nmodel = '/b'\n")?
+    assert (which(all, std.bytes.of_str("{\"model\":\"B\"}"), 2) ?? 9) == 1
+    // Without a name it is the one that is loaded, or the first.
+    assert (which(all, std.bytes.of_str("{}"), 1) ?? 9) == 1
+    assert (which(all, std.bytes.of_str("{}"), 2) ?? 9) == 0
+    assert !(try which(all, std.bytes.of_str("{\"model\":\"C\"}"), 0)).is_ok()
+    assert !(try which(all, std.bytes.of_str("nonsense"), 0)).is_ok()
+}
+
+test "characters are not cut" {
+    let all = std.bytes.of_str("a€")
+    assert whole(all[..1]) == 1
+    assert whole(all[..2]) == 1
+    assert whole(all[..3]) == 1
+    assert whole(all) == 4
+}
+
+test "a call of a tool becomes JSON" {
+    let request = r#"{"tools":[{"type":"function","function":{"name":"put","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"}}}}}]}"#
+    let body = std.json.Cursor.new(std.bytes.of_str(request))
+    let wrote = "\n<function=put>\n<parameter=path>\n5\n</parameter>\n<parameter=lines>\n12\n</parameter>\n<parameter=text>\nif a:\n</parameter>\n  \"b\"\n</parameter>\n</function>\n"
+    let .Some((name, arguments)) = read_call(body, wrote)? else { fail std.NotFound {} }
+    assert name == "put"
+    assert arguments == "{\"path\":\"5\",\"lines\":12,\"text\":\"if a:\\n</parameter>\\n  \\\"b\\\"\"}"
+    assert read_call(body, "hello")?.is_none()
+}
+
+test "JSON is written as in Python" {
+    assert spaced_text(std.json.Cursor.new(std.bytes.of_str("{\"a\":[1,\"\\u00e9\\/\",null],\"b\":{}}")))? == "{\"a\": [1, \"é/\", null], \"b\": {}}"
+}
+
+fn refused(text: str) -> str {
+    let _ = presets(text) catch { ModelError { why } => return why.clone() }
+    ""
+}
+
+test "the list of models" {
+    let all = presets("# two\n[A]\nmodel = \"/a.gguf\"\ntemperature = 0.5\ntop-k = 7\n\n[\"B 1.5\"]\nmodel = '/b.gguf'\n")?
+    assert all.len() == 2
+    assert all[0].name == "A" && all[0].path == "/a.gguf"
+    assert all[0].settings.len() == 2 && all[0].settings[0].0 == "--temperature" && all[0].settings[0].1 == "0.5" && all[0].settings[1].1 == "7"
+    assert all[1].name == "B 1.5" && all[1].path == "/b.gguf"
+    assert all[0].bits == 8 && presets("[A]\nmodel = '/a.gguf'\nconversation-bits = 16\n")?[0].bits == 16
+    assert refused("[A]\nmodel = '/a.gguf'\nconversation-bits = 4\n").contains("conversation-bits")
+    assert refused("") == "the list has no models"
+    assert refused("[A]\ntop-k = 7\n") == "[A] has no model"
+    assert refused("model = '/a.gguf'\n") == "model in the list is outside of a [name]"
+    assert refused("[A]\nmodel = '/a.gguf'\ntop-k = 0\n").contains("top-k")
+    assert refused("[A]\nmodel = '/a.gguf'\nwarmth = 1\n").contains("warmth")
+    assert refused("[A]\nmodel = '/a.gguf'\ntemperature = 'hot'\n").contains("temperature")
+    assert refused("[A]\nmodel = 5\n").contains("model")
+    assert refused("[A]\nmodel = /a.gguf\n").starts_with("line 2 of the list")
+    assert refused("[A]\nmodel = '/a.gguf'\n[A]\n").starts_with("line 3 of the list")
+}
+
+/// A word list with the 256 bytes, the marks, and `ab`, `abc` and `bc`, of which the tokenizer only joins `ab` and `abc`.
+fn small_words() -> (Tokenizer, std.bytes.Bytes) fails { ModelError } {
+    let file = std.bytes.Bytes.new()
+    let t = Tokenizer { at: [], vocab: Map.new(), merges: Map.new(), special: [], single: [], class: Vec.filled(1114112, 0u8), bytes: Vec.filled(324, 0u8) }
+    let names: Vec<str> = []
+    for b in 0..256u64 {
+        let s = ""
+        std.text.push_char(mut s, std.text.Char(seen(b)))
+        names.push(s)
+        t.bytes[seen(b).to_u64()] = b.to_u8()
+        t.single.push(b.to_u32())
+    }
+    for s in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "ab", "abc", "bc"] { names.push(s.clone()) }
+    for i in 0..names.len() {
+        file.push_u64_le(names[i].len())
+        t.at.push(file.len())
+        file.push_str(names[i])
+        t.vocab.insert(names[i].clone(), i.to_u32())
+    }
+    for c in 'a'..='z' { t.class[c] = LETTER }
+    for c in [10u64, 32] { t.class[c] = SPACE }
+    t.merges.insert(97u64 << 32 | 98, 263)
+    t.merges.insert(263u64 << 32 | 99, 1u64 << 32 | 264)
+    (t, file)
+}
+
+fn asked_with(t: Tokenizer, marks: Marks, messages: str) -> Vec<u32> fails { std.json.Bad, std.Malformed, BadRequest } {
+    write_prompt(t, marks, std.json.Cursor.new(std.bytes.of_str("{\"messages\":[$messages]}")))?.0
+}
+
+test "an answer that comes back is known in the tokens that the model wrote" {
+    let (t, file) = small_words()?
+    let marks = Marks.of(t)?
+    let words = file.view_of()
+    let first = "{\"role\":\"user\",\"content\":\"abc\"}"
+    let body = std.json.Cursor.new(std.bytes.of_str("{}"))
+    let past = asked_with(t, marks, first)?
+    let asked = past.len()
+    // `abc` as `a` and `bc`, a line too much, and JSON without spaces: none of it is what the tokenizer or `write_prompt` would write.
+    for i in [97u32, 265, 10, marks.thought, 97, 265, marks.call] { past.push(i) }
+    t.plain("\n<function=f>\n<parameter=x>\n[1,2]\n</parameter>\n</function>\n", mut past)
+    past.push(marks.called)
+    let h = Heard.new(move "call", true)
+    for i in past[asked..] { let _ = h.hear(t, marks, words, body, i) }
+    assert h.message() == "{\"role\":\"assistant\",\"content\":\"abc\",\"reasoning_content\":\"abc\\n\",\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":[1,2]}\"}}]}"
+    let result = "{\"role\":\"tool\",\"content\":\"abc\"}"
+    let next = asked_with(t, marks, "$first,${h.message()},$result")?
+    assert alike(next, past) == asked
+    let own = in_own_words(t, marks, words, body, next, past)
+    assert alike(own, past) == past.len()
+    // Only the answer is another one.
+    let rest = own[past.len()..].to_vec()
+    assert rest[0] == marks.end && next[next.len() - rest.len()..].to_vec() == rest
+    // Two answers, the second one cut off: the first is known, the second is as it was sent.
+    let longer = own.clone()
+    for i in [97u32, 265] { longer.push(i) }
+    let third = asked_with(t, marks, "$first,${h.message()},$result,{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"abc\"},$first")?
+    let again = in_own_words(t, marks, words, body, third, longer)
+    assert alike(again, longer) == own.len()
+    // A client that changed the answer, or another question: nothing is replaced.
+    let changed = asked_with(t, marks, "$first,${h.message().replace("[1,2]", "[1,3]")},$result")?
+    assert in_own_words(t, marks, words, body, changed, past) == changed
+    let other = asked_with(t, marks, "${first.replace("abc", "abd")},${h.message()},$result")?
+    assert in_own_words(t, marks, words, body, other, past) == other
+}
+
+test "a call that is not one stays text" {
+    let (t, file) = small_words()?
+    let marks = Marks.of(t)?
+    let h = Heard.new(move "call", false)
+    let body = std.json.Cursor.new(std.bytes.of_str("{}"))
+    for i in [97u32, marks.call, 98, marks.called] { let _ = h.hear(t, marks, file.view_of(), body, i) }
+    assert h.text == "a<tool_call>b</tool_call>" && h.calls.is_empty()
+    // Cut off in a call.
+    assert sent_back(t, marks, file.view_of(), body, [marks.thought, 97, marks.call, 98]).is_none()
+}

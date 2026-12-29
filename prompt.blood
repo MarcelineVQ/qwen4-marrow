@@ -1,0 +1,248 @@
+/// From a request in the form that OpenAI's servers take to tokens, as the template in the model's file writes them, and from the model's
+/// answer back to that form.
+namespace qwen4
+
+pub struct BadRequest { pub why: str }
+
+/// The tokens that have a meaning of their own.
+@derive(Copy)
+pub struct Marks { start: u32, end: u32, stop: u32, think: u32, thought: u32, call: u32, called: u32 }
+
+pub fn Marks.of(t: Tokenizer) -> Marks fails { ModelError } {
+    let found: Vec<u32> = []
+    for name in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>"] {
+        found.push(t.vocab.lookup(name) ?? fail ModelError { why: "the word list has no $name" })
+    }
+    Marks { start: found[0], end: found[1], stop: found[2], think: found[3], thought: found[4], call: found[5], called: found[6] }
+}
+
+/// Tokens, and the text after them that is not split into tokens yet. What someone wrote only gets in as text, so it can't be a mark.
+struct Page { tokens: Vec<u32>, text: str }
+
+fn Page.mark(mut p: Page, t: Tokenizer, mark: u32) {
+    t.plain(p.text, mut p.tokens)
+    p.text = ""
+    p.tokens.push(mark)
+}
+
+/// Writes a value as Python does, with a space after each comma and colon. The model learned with tools that were written like that.
+fn spaced(v: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let (at, first) = (v, true)
+    match v.kind()? {
+        .Object => {
+            out.push_str("{")
+            while at.next_field()? is .Some(f) {
+                if !first { out.push_str(", ") }
+                first = false
+                std.json.push_str(mut out, f.key_str()?)
+                out.push_str(": ")
+                spaced(f.value, mut out)?
+            }
+            out.push_str("}")
+        }
+        .Array => {
+            out.push_str("[")
+            while at.next_elem()? is .Some(e) {
+                if !first { out.push_str(", ") }
+                first = false
+                spaced(e, mut out)?
+            }
+            out.push_str("]")
+        }
+        .Str => std.json.push_str(mut out, v.as_str()?)
+        _ => out.push_bytes(v.raw()?)
+    }
+}
+
+fn spaced_text(v: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    spaced(v, mut out)?
+    out.to_str()?
+}
+
+/// The text of a message: a string, or a list of parts.
+fn content(message: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadRequest } {
+    let .Some(found) = message.opt_field(key)? else { return "" }
+    let c = found
+    if c.kind()? == .Str { return c.as_str()? }
+    let out = ""
+    while c.next_elem()? is .Some(part) {
+        if part.kind()? == .Str { out.push(part.as_str()?) } else {
+            let kind = part.str_or("type", "text")?
+            if kind != "text" { fail BadRequest { why: "a message has a part of type $kind, but this server only reads text" } }
+            out.push(part.str_or("text", "")?)
+        }
+    }
+    out
+}
+
+const HOW_TO_CALL: str = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+
+/// The conversation of a request as tokens, up to where the answer starts, and whether it starts with thoughts.
+pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor) -> (Vec<u32>, bool) fails { std.json.Bad, std.Malformed, BadRequest } {
+    let (wants, asked): (Option<bool>, Option<str>) = (.None, body.opt_str("reasoning_effort")?)
+    let keep_thoughts = true
+    if body.opt_field("chat_template_kwargs")? is .Some(k) {
+        wants = k.opt_bool("enable_thinking")?
+        if k.opt_str("reasoning_effort")? is .Some(e) { asked = .Some(e) }
+        keep_thoughts = k.bool_or("preserve_thinking", true)?
+    }
+    let effort = if wants == .Some(false) { "off" } else {
+        match asked ?? "high" {
+            "off" | "none" => if wants == .Some(true) { "high" } else { "off" }
+            "minimal" | "low" => "low"
+            "medium" | "high" => "high"
+            "xhigh" | "max" => "xhigh"
+            other => fail BadRequest { why: "there is no reasoning effort $other" }
+        }
+    }
+    let p = Page { tokens: [], text: "" }
+    p.mark(t, marks.start)
+    p.text.push("system\nReasoning effort is set to $effort.")
+    if tools(body)? is .Some(found) {
+        let all = found
+        p.text.push("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+        while all.next_elem()? is .Some(tool) {
+            p.text.push(if tool.get_field("function")?.is_some() && tool.str_or("type", "")? == "function" { spaced_text(tool)? } else {
+                "{\"type\": \"function\", \"function\": ${spaced_text(tool.opt_field("function")? ?? tool)?}}"
+            })
+            p.text.push("\n")
+        }
+        p.text.push("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+        p.mark(t, marks.call)
+        p.text.push(HOW_TO_CALL)
+        p.mark(t, marks.called)
+    }
+    p.mark(t, marks.end)
+    p.text.push("\n")
+    let messages = body.field("messages")?
+    let (last_user, i, at) = (0u64, 0u64, messages)
+    while at.next_elem()? is .Some(m) {
+        if m.str_or("role", "")? == "user" { last_user = i }
+        i += 1
+    }
+    if i == 0 { fail BadRequest { why: "there are no messages" } }
+    i = 0
+    // ponytail: results of tools stay in the order they came in; the template sorts them like the calls, if a program ever mixes them up
+    while messages.next_elem()? is .Some(m) {
+        let role = m.str_or("role", "")?
+        p.mark(t, marks.start)
+        match role {
+            "system" | "developer" => p.text.push("system\n${content(m, "content")?}")
+            "user" => p.text.push("user\n${content(m, "content")?}")
+            "tool" => p.text.push("tool\n${content(m, "content")?}\n")
+            "assistant" => {
+                p.text.push("assistant\n")
+                p.mark(t, marks.think)
+                write_answer(t, marks, m, keep_thoughts || i >= last_user, mut p)?
+            }
+            _ => fail BadRequest { why: "there is no role \"$role\"" }
+        }
+        p.mark(t, marks.end)
+        p.text.push("\n")
+        i += 1
+    }
+    p.mark(t, marks.start)
+    p.text.push("assistant\n")
+    p.mark(t, marks.think)
+    if effort == "off" { p.mark(t, marks.thought) }
+    (p.tokens, effort != "off")
+}
+
+/// The tools of a request, if it has any and wants them used.
+fn tools(body: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if body.opt_field("tool_choice")? is .Some(c) { if c.kind()? == .Str && c.as_str()? == "none" { return .None } }
+    let .Some(all) = body.opt_field("tools")? else { return .None }
+    let at = all
+    if at.next_elem()?.is_some() { .Some(all) } else { .None }
+}
+
+/// What follows `<think>` in a message of the model.
+fn write_answer(t: Tokenizer, marks: Marks, m: std.json.Cursor, thoughts: bool, mut p: Page) fails { std.json.Bad, std.Malformed, BadRequest } {
+    if thoughts { p.text.push(content(m, if m.get_field("reasoning_content")?.is_some() { "reasoning_content" } else { "reasoning" })?.trim()) }
+    p.mark(t, marks.thought)
+    p.text.push(content(m, "content")?.trim())
+    if m.opt_field("tool_calls")? is .Some(found) {
+        let calls = found
+        while calls.next_elem()? is .Some(c) { write_call(t, marks, c, mut p)? }
+    }
+}
+
+fn write_call(t: Tokenizer, marks: Marks, call: std.json.Cursor, mut p: Page) fails { std.json.Bad, std.Malformed, BadRequest } {
+    let f = call.opt_field("function")? ?? call
+    p.mark(t, marks.call)
+    p.text.push("\n<function=${f.str_or("name", "")?}>\n")
+    if f.opt_field("arguments")? is .Some(given) {
+        // Usually it is JSON in a string.
+        let inside = if given.kind()? == .Str { given.as_str()? } else { spaced_text(given)? }
+        if !inside.trim().is_empty() {
+            let all = std.json.Cursor.new(std.bytes.of_str(inside))
+            if all.kind()? != .Object { fail BadRequest { why: "the arguments of a call are not an object" } }
+            while all.next_field()? is .Some(a) {
+                p.text.push("<parameter=${a.key_str()?}>\n${if a.value.kind()? == .Str { a.value.as_str()? } else { spaced_text(a.value)? }}\n</parameter>\n")
+            }
+        }
+    }
+    p.text.push("</function>\n")
+    p.mark(t, marks.called)
+}
+
+/// Whether a tool wants text there, so that `5` is the text and not the number.
+fn wants_text(body: std.json.Cursor, tool: str, parameter: str) -> bool fails { std.json.Bad } {
+    let .Some(found) = tools(body)? else { return false }
+    let all = found
+    while all.next_elem()? is .Some(one) {
+        let f = one.opt_field("function")? ?? one
+        if f.str_or("name", "")? != tool { continue }
+        let .Some(p) = f.opt_field("parameters")? else { return false }
+        let .Some(p) = p.opt_field("properties")? else { return false }
+        let .Some(p) = p.opt_field(parameter)? else { return false }
+        let .Some(kind) = p.opt_field("type")? else { return false }
+        return kind.kind()? == .Str && kind.as_str()? == "string"
+    }
+    false
+}
+
+fn is_json(text: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text))
+        c.skip_value()?
+        c.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// What the model wrote between the marks of a call: the name of the tool, and its arguments as JSON. `None` if it isn't a call.
+pub fn read_call(body: std.json.Cursor, text: str) -> Option<(str, str)> fails { std.json.Bad } {
+    let .Ok(start) = (try text.find("<function=")) else { return .None }
+    let rest = text[start + 10..]
+    let .Ok(end) = (try rest.find(">")) else { return .None }
+    let name = rest[..end].trim().clone()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    let at = end + 1
+    while (try rest.find_from("<parameter=", at)) is .Ok(from) {
+        let .Ok(named) = (try rest.find_from(">", from)) else { break }
+        let key = rest[from + 11..named].clone()
+        // A value may have such a line inside, but not one that is followed by the next parameter or the end.
+        let (close, next) = (named + 1, rest.len())
+        let search = named + 1
+        close = rest.len()
+        while (try rest.find_from("</parameter>", search)) is .Ok(c) {
+            let after = rest[c + 12..].trim()
+            close = c
+            next = c + 12
+            if after.starts_with("<parameter=") || after.starts_with("</function>") || after.is_empty() { break }
+            search = c + 12
+        }
+        let value = rest[named + 1..close].clone()
+        if value.starts_with("\n") { value = value[1..].clone() }
+        if value.ends_with("\n") { value = value[..value.len() - 1].clone() }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+        if !wants_text(body, name, key)? && is_json(value) { out.push_str(value.trim()) } else { std.json.push_str(mut out, value) }
+        at = next
+    }
+    out.push_str("}")
+    .Some((name, out.to_str() ?? "{}"))
+}
