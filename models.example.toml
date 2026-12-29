@@ -4,3 +4,5 @@
 # writing, for no gain that we could measure.
 [Qwen4-35B-A3B]
 model = "/path/to/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"
+# With the picture part of the model it also reads pictures.
+# pictures = "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"

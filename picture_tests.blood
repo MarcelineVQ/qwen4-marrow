@@ -1,0 +1,11 @@
+namespace qwen4
+
+test "sizes are those of the original" {
+    // Asked of `smart_resize` in transformers with 65,536 to 4,194,304 pixels.
+    assert seen_size(640, 488, 4096) == (20, 15)
+    assert seen_size(1920, 1080, 4096) == (60, 34)
+    assert seen_size(400, 300, 4096) == (12, 9)
+    assert seen_size(1040, 1200, 4096) == (32, 38)
+    assert seen_size(4000, 3000, 4096) == (73, 55)
+    assert seen_size(20, 30, 4096) == (7, 10)
+}

@@ -1235,11 +1235,14 @@ PROGRAM settle(Args p) {
 
 // ---- Attention
 
+// The position that pair `f` of token `pos` is turned by. With a picture in the conversation there is a table with three for each token, its time, row and
+// column, which the pairs take in turns. For text all three are the same.
+static __device__ __forceinline__ int placed(uint64_t table, int pos, int f) { return table ? ((const int *) table)[pos * 3 + f % 3] : pos; }
 // Turns the first 64 numbers of a vector by its position; pairs are 32 apart.
-static __device__ __forceinline__ float turned(const float * x, int i, int pos) {
+static __device__ __forceinline__ float turned(const float * x, int i, int pos, uint64_t table) {
     if (i >= 64) { return x[i]; }
     int f = i & 31;
-    float angle = pos * powf(1e7f, -f / 32.0f), c = cosf(angle), s = sinf(angle);
+    float angle = placed(table, pos, f) * powf(1e7f, -f / 32.0f), c = cosf(angle), s = sinf(angle);
     return i < 32 ? x[i] * c - x[i + 32] * s : x[i] * c + x[i - 32] * s;
 }
 // The keys, values and block keys of a layer lie in pieces of 4,096 tokens, each piece further down than the one before it, as the conversation
@@ -1294,7 +1297,7 @@ static __device__ __forceinline__ half * block_at(uint64_t base, int64_t block) 
     return (half *) (base - (block / (PIECE / 4)) * PIECE_BYTES) + (block % (PIECE / 4)) * 128;
 #endif /* CELLS_16 */
 }
-// Keeps keys and values. 0 kept keys, 1 kept values, 2 keys, 3 values, 4 position of the first. Groups: tokens * 2, 256 threads.
+// Keeps keys and values. 0 kept keys, 1 kept values, 2 keys, 3 values, 4 the first token, 5 table of positions or 0. Groups: tokens * 2, 256 threads.
 PROGRAM keep(Args p) {
 #ifndef CELLS_16
     __shared__ float k[256], s[8];
@@ -1306,12 +1309,12 @@ PROGRAM keep(Args p) {
     __syncthreads();
 #ifndef CELLS_16
     float by;
-    cell_at(p.a[0], cell, blockIdx.x % 2)[TID] = packed(turned(k, TID, N(4) + blockIdx.x / 2), &by, s, 8);
+    cell_at(p.a[0], cell, blockIdx.x % 2)[TID] = packed(turned(k, TID, N(4) + blockIdx.x / 2, p.a[5]), &by, s, 8);
     if (TID == 0) { *cell_scale(p.a[0], cell, blockIdx.x % 2) = by; }
     cell_at(p.a[1], cell, blockIdx.x % 2)[TID] = packed(F(3)[from + TID], &by, s, 8);
     if (TID == 0) { *cell_scale(p.a[1], cell, blockIdx.x % 2) = by; }
 #else /* CELLS_16 */
-    cell_at(p.a[0], cell, blockIdx.x % 2)[TID] = __float2half(turned(k, TID, N(4) + blockIdx.x / 2));
+    cell_at(p.a[0], cell, blockIdx.x % 2)[TID] = __float2half(turned(k, TID, N(4) + blockIdx.x / 2, p.a[5]));
     cell_at(p.a[1], cell, blockIdx.x % 2)[TID] = __float2half(F(3)[from + TID]);
 #endif /* CELLS_16 */
 }
@@ -1319,7 +1322,7 @@ PROGRAM keep(Args p) {
 // Chosen blocks of 4 cells, then those that are not a whole block yet.
 #define CELL(c) (list && (c) < blocks * 4 ? (int64_t) list[(c) >> 2] * 4 + ((c) & 3) : (int64_t) (c) + (all - blocks) * 4)
 // The 8 heads of a token that share keys and values look at everything before it, with the tensor cores: keys and values come only once for all of
-// them. 0 y, 1 queries and gates, 2 query norm, 3 kept keys, 4 kept values, 5 position of the first, 6 chosen blocks or 0, 7 how many. Lanes of a warp
+// them. 0 y, 1 queries and gates, 2 query norm, 3 kept keys, 4 kept values, 5 the first token, 6 chosen blocks or 0, 7 how many, 8 table of positions or 0. Lanes of a warp
 // are 8 groups `g` of 4 `f`, as `tile_multiply` wants them. Shares are 16-bit numbers.
 // For a few tokens each group takes only 256 cells, so that more of the card has work, and `attend_join` puts the parts together.
 static __device__ __forceinline__ uint32_t halves(half a, half b) { half2 h = __halves2half2(a, b); uint32_t u; memcpy(&u, &h, 4); return u; }
@@ -1344,7 +1347,7 @@ template <int CELL_TILES, bool PARTS> static __device__ __forceinline__ void att
         sum += v[i] * v[i];
         v[i] *= F(2)[d];
         if (d < 64) {
-            float other = x[g * 512 + (d ^ 32)] * F(2)[d ^ 32], angle = (N(5) + t) * powf(1e7f, -(d & 31) / 32.0f);
+            float other = x[g * 512 + (d ^ 32)] * F(2)[d ^ 32], angle = placed(p.a[8], N(5) + t, d & 31) * powf(1e7f, -(d & 31) / 32.0f);
             v[i] = v[i] * cosf(angle) + (d < 32 ? -other : other) * sinf(angle);
         }
     }
@@ -1493,7 +1496,7 @@ PROGRAM attend_join(Args p) {
 // ---- The index: which blocks of 4 tokens full attention looks at when it can't look at all of them
 
 // The key of each block that is now whole: the mean of its tokens' keys, normalized, at the position of its first token.
-// 0 block keys, 1 the new tokens' keys, 2 the last 4 older ones, 3 weights, 4 older tokens. Groups: new blocks, 128 threads.
+// 0 block keys, 1 the new tokens' keys, 2 the last 4 older ones, 3 weights, 4 older tokens, 5 table of positions or 0. Groups: new blocks, 128 threads.
 PROGRAM pool(Args p) {
     __shared__ float s[8], k[128];
     int past = N(4), block = past / 4 + blockIdx.x;
@@ -1504,10 +1507,10 @@ PROGRAM pool(Args p) {
     __syncthreads();
 #ifndef CELLS_16
     float by;
-    block_at(p.a[0], block)[TID] = packed(turned(k, TID, block * 4), &by, s, 4);
+    block_at(p.a[0], block)[TID] = packed(turned(k, TID, block * 4, p.a[5]), &by, s, 4);
     if (TID == 0) { *block_scale(p.a[0], block) = by; }
 #else /* CELLS_16 */
-    block_at(p.a[0], block)[TID] = __float2half(turned(k, TID, block * 4));
+    block_at(p.a[0], block)[TID] = __float2half(turned(k, TID, block * 4, p.a[5]));
 #endif /* CELLS_16 */
 }
 // Keeps the last 4 tokens' keys. 0 where, 1 the new tokens' keys, 2 older tokens, 3 new tokens. Groups: up to 4 new tokens, 128 threads.
@@ -1518,14 +1521,14 @@ PROGRAM tail(Args p) {
 // How well blocks fit tokens: the sum of 4 heads' scores, without those below 0, with the tensor cores.
 #define MOST_BLOCKS 49152
 // Queries as the tensor cores want them, turned by their position, once for all groups. A tile has the 4 heads of 2 tokens; each number is a rounded one and a rest.
-// 0 where to, 1 normalized queries, 2 older tokens, 3 tokens. Groups: tokens / 2, 256 threads.
+// 0 where to, 1 normalized queries, 2 older tokens, 3 tokens, 4 table of positions or 0. Groups: tokens / 2, 256 threads.
 #define PAIR (2 * 8 * 32)
 PROGRAM turn_pairs(Args p) {
     int lane = TID & 31, d = TID >> 5, g = lane >> 2, f = lane & 3, t = blockIdx.x * 2 + (g >> 2);
     const float * x = F(1) + (int64_t) min(t, N(3) - 1) * 512 + (g & 3) * 128;
     float v[4];
     #pragma unroll
-    for (int i = 0; i < 4; i++) { v[i] = t < N(3) ? turned(x, f * 32 + d * 4 + i, N(2) + t) : 0; }
+    for (int i = 0; i < 4; i++) { v[i] = t < N(3) ? turned(x, f * 32 + d * 4 + i, N(2) + t, p.a[4]) : 0; }
     uint2 * to = (uint2 *) p.a[0] + (int64_t) blockIdx.x * PAIR + TID, high, low;
     high.x = two_halves(v[0], v[1], &low.x); high.y = two_halves(v[2], v[3], &low.y);
     to[0] = high; to[256] = low;
@@ -1942,3 +1945,4 @@ PROGRAM best_words(Args p) {
 PROGRAM arrange_16(Args p) { arrange<IQ2_XXS>(p); }
 PROGRAM arrange_17(Args p) { arrange<IQ2_XS>(p); }
 PROGRAM arrange_22(Args p) { arrange<IQ2_S>(p); }
+#include "picture.h"

@@ -8,8 +8,8 @@ const HEAD_ROOM: u64 = 65536
 const BODY_ROOM: u64 = 33554432
 
 /// A model that can be chosen: a section of the list, `[name]`, with `model = PATH` and settings like those of the command line without the dashes.
-/// `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
-pub struct Preset { pub name: str, pub path: str, pub bits: u64, settings: Vec<(str, str)> }
+/// `pictures` is the path of the model's picture part, if it should see. `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
+pub struct Preset { pub name: str, pub path: str, pub pictures: str, pub bits: u64, settings: Vec<(str, str)> }
 
 /// The models of a TOML list, in its order.
 pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
@@ -18,10 +18,14 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
     let all: Vec<Preset> = []
     for m in models {
         let .Table(entries) = m.value else { fail ModelError { why: "${m.key} in the list is outside of a [name]" } }
-        let (path, bits, settings): (str, u64, Vec<(str, str)>) = ("", 8, [])
+        let (path, pictures, bits, settings): (str, str, u64, Vec<(str, str)>) = ("", "", 8, [])
         for e in entries {
             if e.key == "model" && e.value is .Str(p) {
                 path = p.clone()
+                continue
+            }
+            if e.key == "pictures" && e.value is .Str(p) {
+                pictures = p.clone()
                 continue
             }
             if e.key == "conversation-bits" && e.value is .Int(n) && (n == 8 || n == 16) {
@@ -34,7 +38,7 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
             settings.push(("--${e.key}", value))
         }
         if path.is_empty() { fail ModelError { why: "[${m.key}] has no model" } }
-        all.push(Preset { name: m.key.clone(), path, bits, settings })
+        all.push(Preset { name: m.key.clone(), path, pictures, bits, settings })
     }
     if all.is_empty() { fail ModelError { why: "the list has no models" } }
     all
@@ -249,7 +253,7 @@ fn sent_back(t: Tokenizer, marks: Marks, file: [u8], body: std.json.Cursor, wrot
     for token in wrote { let _ = h.hear(t, marks, file, body, token) }
     if !(h.part is .Text) { return .None }
     let _ = h.pass_on(true)
-    let p = Page { tokens: [], text: "" }
+    let p = Page { tokens: [], text: "", shown: [] }
     write_answer(t, marks, std.json.Cursor.new(std.bytes.of_str(h.message())), true, mut p) catch { _ => return .None }
     t.plain(p.text, mut p.tokens)
     .Some(p.tokens)
@@ -321,15 +325,15 @@ fn save(mut talks: Talks, m: Model, now: bool) -> bool needs { Gpu, Maps, Pages,
     }
 }
 
-/// Answers one request. Fails only if the model can't go on.
-fn answer(mut m: Model, mut talks: Talks, file: [u8], t: Tokenizer, marks: Marks, p: Preset, job: Job, fd: std.os.Fd) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ModelError, GpuError } {
+/// Answers one request. Fails only if the model can't go on. `part` is the model's picture part, or empty.
+fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, marks: Marks, p: Preset, job: Job, fd: std.os.Fd) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ModelError, GpuError } {
     let body = std.json.Cursor.new(job.body)
     let start = std.sys.Clock.now()
     let asked = try {
-        let (prompt, thinks) = write_prompt(t, marks, body)?
+        let (prompt, thinks, shown) = write_prompt(t, marks, body, !part.is_empty())?
         let (taste, most) = settings(file, p, body, start)?
         let usage = if body.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-        (prompt, thinks, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?)
+        (prompt, thinks, shown, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?)
     } catch {
         BadRequest { why } => {
             reply(fd, 400, error_json(400, why))
@@ -344,16 +348,17 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], t: Tokenizer, marks: Marks
             return
         }
     }
-    let (prompt, thinks, taste, most, stream, usage, remembers) = asked
+    let (prompt, thinks, shown, taste, most, stream, usage, remembers) = asked
     if job.wish is .Prompt {
         let (text, ids) = (std.bytes.Bytes.new(), "")
         for i in prompt {
-            t.decode(file, i, mut text)
-            ids.push(if ids.is_empty() { "$i" } else { ",$i" })
+            t.decode(file, word_of(i).to_u32(), mut text)
+            ids.push(if ids.is_empty() { "${word_of(i)}" } else { ",${word_of(i)}" })
         }
         reply(fd, 200, "{\"prompt\":${quoted(std.text.from_utf8_lossy(text.view_of()))},\"tokens\":[$ids]}")
         return
     }
+    let same_most: u64 = 0
     if remembers {
         // The conversation that is on the card or on disk, whichever has more of this one.
         let (plain, most) = (prompt.clone(), 0u64)
@@ -366,10 +371,22 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], t: Tokenizer, marks: Marks
                 prompt = move own
             }
         }
+        same_most = most
+        // An answer in the model's own words may be longer or shorter, and what comes after it has moved.
+        find_shown(mut shown, prompt)
     }
     if prompt.len() >= m.context {
         // Programs know these words from llama.cpp, and make the conversation shorter.
         reply(fd, 400, "{\"error\":{\"code\":400,\"message\":\"request (${prompt.len()} tokens) exceeds the available context size (${m.context} tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":${prompt.len()},\"n_ctx\":${m.context}}}")
+        return
+    }
+    // Those that will have to be looked at, while the answer can still be that one is damaged.
+    let damaged = try {
+        for i in 0..shown.len() { if shown[i].end() > same_most { shown[i].prepare()? } }
+        ""
+    } catch { BadRequest { why } => why }
+    if !damaged.is_empty() {
+        reply(fd, 400, error_json(400, damaged))
         return
     }
     let v = Voice { stream, name: p.name.clone(), id: "chatcmpl-$start", created: std.sys.Clock.wall().ns / 1000000000, gone: false }
@@ -383,7 +400,14 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], t: Tokenizer, marks: Marks
         }
     }
     if !remembers { m.forget()? }
+    let pictures = shown.len()
+    m.show(move shown)?
     let known = m.resume(prompt)?
+    if pictures > 0 {
+        let from = std.sys.Clock.now()
+        let looked = m.look_at(part, gguf.inspect(part, part.len()), known) catch { BadRequest { why } => fail ModelError { why }, _ => ? }
+        if looked > 0 { std.sys.Stdio.eprintln("${p.name}: looked at $looked of $pictures pictures in ${(std.sys.Clock.now() - from) / 1000000} ms") }
+    }
     // The next request usually starts with this whole prompt, but often not with the answer exactly as it was written. All but the last token,
     // so that the same request can come again.
     let at = known
@@ -467,6 +491,12 @@ fn host(p: Preset, programs_file: str, idle: u64, folder_talks: str, status: std
     let file = map.view_of()
     let info = gguf.inspect(file, file.len())
     if !info.is_ok() { fail JoinError { why: "${p.path} is not a GGUF model" } }
+    // Without a picture part this is the model's file again, which costs nothing, and `part` stays empty.
+    if !p.pictures.is_empty() { must_exist(p.pictures, "picture part of the model")? }
+    let part_map = open(if p.pictures.is_empty() { p.path } else { p.pictures }, "${std.sys.temp_dir()}/qwen4-pictures-$start")?
+    defer { let _ = try part_map.close() }
+    let part = if p.pictures.is_empty() { part_map.view_of()[..0] } else { part_map.view_of() }
+    if !part.is_empty() && !gguf.inspect(part, part.len()).is_ok() { fail JoinError { why: "${p.pictures} is not a GGUF file" } }
     let t = Tokenizer.load(file)?
     let marks = Marks.of(t)?
     let card = Card.open(std.sys.Fs.read(if p.bits == 16 { programs_file.replace(".fatbin", "-16.fatbin") } else { programs_file.clone() })?, programs())?
@@ -505,7 +535,7 @@ fn host(p: Preset, programs_file: str, idle: u64, folder_talks: str, status: std
             }
             status.with { mut s => s.busy = true }
             let why = try {
-                answer(mut m, mut talks, file, t, marks, p, job, fd)?
+                answer(mut m, mut talks, file, part, t, marks, p, job, fd)?
                 ""
             } catch {
                 ModelError { why } => why

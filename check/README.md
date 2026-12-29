@@ -27,6 +27,8 @@ two versions can be compared. `check/replay.py make FOLDER TEXTS` makes the conv
 
 `check/record.sh` records what the card does while a build writes in such a conversation, and `check/programs.py BEFORE AFTER` shows what each program takes in two recordings.
 
+`check/pictures.py PICTURE_PART.gguf PICTURE` compares what the engine makes of a picture with the same sums in NumPy. With a NumPy that has a fast library it takes seconds, otherwise minutes.
+
 `blood test` has a state machine, a power cut at every write, and random lives for the saving code, and `check/template.py` compares its prompts with the template
 in the model's file.
 

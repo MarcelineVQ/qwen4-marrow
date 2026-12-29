@@ -1,0 +1,187 @@
+/// Pictures: from a file of one to vectors that take the place of words, with the picture part of the model, a GGUF file of its own ("mmproj").
+///
+/// Checked against transformers' `qwen4_moe` with `check/pictures.py`.
+namespace qwen4
+
+/// The most tokens that a picture becomes; a bigger one is made smaller. The time for one grows with their square.
+pub const MOST_SEEN: u64 = 4096
+/// A token stands for so many pixels each way: 2 x 2 patches of 16.
+const TILE: u64 = 32
+const PATCH: u64 = 16
+const SEEN: u64 = 1152
+const BENT: u64 = 4304
+const LOOKS: u64 = 27
+/// So many patches at a time go through the wide matrices.
+const SLICE: u64 = 2048
+/// Room for the matrices of a layer, or for the biggest one of the end.
+const LAYER_ROOM: u64 = 43000000
+
+const UNREADABLE: str = "a picture can't be read: it is damaged, or not a PNG, JPEG, WebP, GIF or BMP file"
+
+/// A picture in the size that the model gets, `wide` x `high` tokens. `number` is made from all of it.
+pub struct Picture { pub wide: u64, pub high: u64, pixels: Vec<u8>, pub number: u64 }
+
+/// The nearest multiple of a tile, and of two that are as near the even one, as Python rounds.
+fn tiles(x: u64) -> u64 {
+    let (q, r) = (x / TILE, x % TILE)
+    std.num.max(if r > TILE / 2 || (r == TILE / 2 && q % 2 == 1) { q + 1 } else { q }, 1)
+}
+
+/// How many tokens wide and high a picture becomes: 64 of them at least.
+pub fn seen_size(w: u64, h: u64, most: u64) -> (u64, u64) {
+    let (a, b) = (tiles(w), tiles(h))
+    let (fw, fh, tile) = (w.to_f64(), h.to_f64(), TILE.to_f64())
+    if a * b > most {
+        let by = std.f64.sqrt(fw * fh / (most * TILE * TILE).to_f64()) * tile
+        return (std.num.max((fw / by).to_u64(), 1), std.num.max((fh / by).to_u64(), 1))
+    }
+    if a * b < 64 {
+        let by = std.f64.sqrt((64 * TILE * TILE).to_f64() / (fw * fh)) / tile
+        return (std.f64.ceil(fw * by).to_u64(), std.f64.ceil(fh * by).to_u64())
+    }
+    (a, b)
+}
+
+/// Reads the file of a picture. What is transparent becomes white.
+pub fn Picture.of(bytes: [u8], most: u64) -> Picture fails { BadRequest } {
+    let found = try {
+        let whole = image.flatten_rgba(image.decode(bytes, image.Caps.default())?, 0xffffff)?
+        let (w, h) = (whole.w.to_u64(), whole.h.to_u64())
+        if w == 0 || h == 0 || w > 200 * h || h > 200 * w { fail BadRequest { why: "a picture is too narrow" } }
+        let (wide, high) = seen_size(w, h, most)
+        (wide, high, image.resample(whole, (wide * TILE).to_u32(), (high * TILE).to_u32(), .Bicubic)?)
+    } catch {
+        image.Error.PixelLimit { w, h } => fail BadRequest { why: "a picture of $w x $h is too big" }
+        image.Error.Malformed | image.Error.Unsupported => fail BadRequest { why: UNREADABLE }
+        BadRequest { why } => fail BadRequest { why }
+    }
+    let (wide, high, small) = found
+    let number = std.hash.fnv1a_from(std.hash.mix64(wide * 65536 + high), small.pixels)
+    Picture { wide, high, pixels: small.pixels.clone(), number }
+}
+
+pub fn Picture.tokens(p: Picture) -> u64 { p.wide * p.high }
+
+/// Row and column of each patch, in the order that has the 4 of a token together.
+fn Picture.places(p: Picture) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(p.tokens() * 8)
+    for r in 0..p.high { for c in 0..p.wide { for i in 0..4u64 {
+        out.push((r * 2 + i / 2).to_u32())
+        out.push((c * 2 + i % 2).to_u32())
+    } } }
+    out
+}
+
+/// The patches as numbers from -1 to 1: all red ones of a patch, then green, then blue.
+fn Picture.patches(p: Picture, places: [u32], from: u64, n: u64) -> Vec<u32> {
+    let value: Vec<u32> = []
+    for i in 0..256u64 { value.push((i.to_f32() / 127.5f32 - 1.0f32).to_bits()) }
+    let out: Vec<u32> = Vec.with_capacity(n * PATCH * PATCH * 3)
+    let line = p.wide * TILE
+    for t in from..from + n {
+        let (row, col) = (places[t * 2].to_u64() * PATCH, places[t * 2 + 1].to_u64() * PATCH)
+        for color in 0..3u64 { for y in 0..PATCH {
+            let at = ((row + y) * line + col) * 4 + color
+            for x in 0..PATCH { out.push(value[p.pixels[at + x * 4].to_u64()]) }
+        } }
+    }
+    out
+}
+
+/// Every program that this uses.
+pub fn picture_programs() -> Vec<str> { ["picture_multiply", "picture_level", "picture_place", "picture_turn", "picture_look"] }
+
+/// The bytes on the card that a picture needs for a while.
+pub fn Picture.room(p: Picture) -> u64 {
+    let n = p.tokens() * 4
+    LAYER_ROOM + n * (2 * SEEN * 4 + 3 * 16 * 80 * 2 + 8) + SLICE * BENT * 4 + 65536
+}
+
+fn put(file: [u8], info: gguf.Info, name: str, count: u64, mut at: u64) -> (u64, u64) needs { Gpu } fails { ModelError, GpuError } {
+    let t = find(file, info, name)?
+    if t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3] != count { fail ModelError { why: "$name has an unexpected shape" } }
+    if t.elem_type != 0 && t.elem_type != 30 { fail ModelError { why: "$name has format ${t.elem_type}, which has no program for pictures yet" } }
+    let from = info.data_offset + t.offset
+    let here = take(mut at, t.byte_len)
+    Gpu.write(here, file[from..from + t.byte_len])?
+    (here, t.elem_type.to_u64())
+}
+
+/// y = bent(x * matrix + bias) + more
+fn see_multiply(y: u64, matrix: (u64, u64), bias: u64, x: u64, n: u64, cols: u64, rows: u64, how: u64, more: u64) needs { Gpu } fails { GpuError } {
+    Gpu.run("picture_multiply", ((rows + 63) / 64, (n + 63) / 64), 128, [y, matrix.0, bias, x, n, cols, rows, matrix.1, how, more])?
+}
+
+/// The vectors of a picture, `DIM` numbers for each token. `room` is memory on the card that is free until this returns.
+pub fn Picture.see(p: Picture, file: [u8], info: gguf.Info, room: u64) -> Vec<u8> needs { Gpu } fails { ModelError, GpuError } {
+    let (n, at) = (p.tokens() * 4, room)
+    let matrices = take(mut at, LAYER_ROOM)
+    let (x, y, heads) = (take(mut at, n * SEEN * 4), take(mut at, n * SEEN * 4), take(mut at, n * 3 * 16 * 80 * 2))
+    let (places_at, part) = (take(mut at, n * 8), take(mut at, SLICE * BENT * 4))
+    let places = p.places()
+    Gpu.write_u32(places_at, places)?
+    // Both matrices see the same picture, as it doesn't move.
+    let (one, two) = (find(file, info, "v.patch_embd.weight")?, find(file, info, "v.patch_embd.weight.1")?)
+    let count = SEEN * PATCH * PATCH * 3
+    if one.elem_type != 0 || two.elem_type != 0 || one.byte_len != count * 4 || two.byte_len != count * 4 { fail ModelError { why: "the matrices for patches have an unexpected shape" } }
+    let both: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let a = std.f32.from_bits(little(file, info.data_offset + one.offset + i * 4, 4).to_u32())
+        both.push((a + std.f32.from_bits(little(file, info.data_offset + two.offset + i * 4, 4).to_u32())).to_bits())
+    }
+    {
+        let to = matrices
+        let matrix = take(mut to, count * 4)
+        Gpu.write_u32(matrix, both)?
+        let bias = put(file, info, "v.patch_embd.bias", SEEN, mut to)?
+        let table = put(file, info, "v.position_embd.weight", SEEN * 48 * 48, mut to)?
+        if table.1 != 0 { fail ModelError { why: "the table of places has an unexpected format" } }
+        let from: u64 = 0
+        while from < n {
+            let some = std.num.min(SLICE, n - from)
+            Gpu.write_u32(part, p.patches(places, from, some))?
+            see_multiply(x + from * SEEN * 4, (matrix, 0), bias.0, part, some, PATCH * PATCH * 3, SEEN, 0, 0)?
+            from += some
+        }
+        Gpu.run("picture_place", (n, 1), 128, [x, table.0, places_at, p.high * 2, p.wide * 2])?
+    }
+    for l in 0..LOOKS {
+        // ponytail: the card waits for these, 0.1 s for all layers; two places in turns would let them come while it works
+        let (to, name) = (matrices, "v.blk.$l")
+        let (norm, norm_bias) = (put(file, info, "$name.ln1.weight", SEEN, mut to)?, put(file, info, "$name.ln1.bias", SEEN, mut to)?)
+        let (three, three_bias) = (put(file, info, "$name.attn_qkv.weight", SEEN * SEEN * 3, mut to)?, put(file, info, "$name.attn_qkv.bias", SEEN * 3, mut to)?)
+        let (out, out_bias) = (put(file, info, "$name.attn_out.weight", SEEN * SEEN, mut to)?, put(file, info, "$name.attn_out.bias", SEEN, mut to)?)
+        let (next, next_bias) = (put(file, info, "$name.ln2.weight", SEEN, mut to)?, put(file, info, "$name.ln2.bias", SEEN, mut to)?)
+        let (up, up_bias) = (put(file, info, "$name.ffn_up.weight", SEEN * BENT, mut to)?, put(file, info, "$name.ffn_up.bias", BENT, mut to)?)
+        let (down, down_bias) = (put(file, info, "$name.ffn_down.weight", BENT * SEEN, mut to)?, put(file, info, "$name.ffn_down.bias", SEEN, mut to)?)
+        Gpu.run("picture_level", (n, 1), 128, [y, x, norm.0, norm_bias.0])?
+        let from: u64 = 0
+        while from < n {
+            let some = std.num.min(SLICE, n - from)
+            see_multiply(part, three, three_bias.0, y + from * SEEN * 4, some, SEEN, SEEN * 3, 0, 0)?
+            Gpu.run("picture_turn", (some, 1), 256, [heads, part, places_at, from, n])?
+            from += some
+        }
+        Gpu.run("picture_look", (16, (n + 63) / 64), 128, [y, 0, n, heads])?
+        see_multiply(x, out, out_bias.0, y, n, SEEN, SEEN, 0, x)?
+        Gpu.run("picture_level", (n, 1), 128, [y, x, next.0, next_bias.0])?
+        from = 0
+        while from < n {
+            let some = std.num.min(SLICE, n - from)
+            see_multiply(part, up, up_bias.0, y + from * SEEN * 4, some, SEEN, BENT, 1, 0)?
+            see_multiply(x + from * SEEN * 4, down, down_bias.0, part, some, BENT, SEEN, 0, x + from * SEEN * 4)?
+            from += some
+        }
+    }
+    // Then 4 patches become a token.
+    let (done, first, second) = (matrices, matrices, matrices)
+    let (norm, norm_bias) = (put(file, info, "v.post_ln.weight", SEEN, mut done)?, put(file, info, "v.post_ln.bias", SEEN, mut done)?)
+    Gpu.run("picture_level", (n, 1), 128, [y, x, norm.0, norm_bias.0])?
+    let (join, join_bias) = (put(file, info, "mm.0.weight", SEEN * 4 * SEEN * 4, mut first)?, put(file, info, "mm.0.bias", SEEN * 4, mut first)?)
+    see_multiply(x, join, join_bias.0, y, n / 4, SEEN * 4, SEEN * 4, 2, 0)?
+    let (last, last_bias) = (put(file, info, "mm.2.weight", SEEN * 4 * DIM, mut second)?, put(file, info, "mm.2.bias", DIM, mut second)?)
+    see_multiply(y, last, last_bias.0, x, n / 4, SEEN * 4, DIM, 0, 0)?
+    let out: Vec<u8> = Vec.filled(n / 4 * DIM * 4, 0u8)
+    Gpu.read(mut out, y)?
+    out
+}

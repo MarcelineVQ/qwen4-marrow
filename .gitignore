@@ -5,3 +5,4 @@ build/
 models.toml
 models/
 AGENTS.local.md
+__pycache__/

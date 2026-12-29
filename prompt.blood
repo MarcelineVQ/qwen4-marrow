@@ -6,23 +6,43 @@ pub struct BadRequest { pub why: str }
 
 /// The tokens that have a meaning of their own.
 @derive(Copy)
-pub struct Marks { start: u32, end: u32, stop: u32, think: u32, thought: u32, call: u32, called: u32 }
+pub struct Marks { start: u32, end: u32, stop: u32, think: u32, thought: u32, call: u32, called: u32, seen: u32, saw: u32 }
 
 pub fn Marks.of(t: Tokenizer) -> Marks fails { ModelError } {
     let found: Vec<u32> = []
-    for name in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>"] {
+    for name in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|vision_start|>", "<|vision_end|>"] {
         found.push(t.vocab.lookup(name) ?? fail ModelError { why: "the word list has no $name" })
     }
-    Marks { start: found[0], end: found[1], stop: found[2], think: found[3], thought: found[4], call: found[5], called: found[6] }
+    Marks { start: found[0], end: found[1], stop: found[2], think: found[3], thought: found[4], call: found[5], called: found[6], seen: found[7], saw: found[8] }
 }
 
 /// Tokens, and the text after them that is not split into tokens yet. What someone wrote only gets in as text, so it can't be a mark.
-struct Page { tokens: Vec<u32>, text: str }
+struct Page { tokens: Vec<u32>, text: str, shown: Vec<Shown> }
 
 fn Page.mark(mut p: Page, t: Tokenizer, mark: u32) {
     t.plain(p.text, mut p.tokens)
     p.text = ""
     p.tokens.push(mark)
+}
+
+/// Puts a picture there, from its address in a request, which has to be the picture itself: `data:image/png;base64,...`.
+fn Page.show(mut p: Page, t: Tokenizer, marks: Marks, address: str) fails { BadRequest } {
+    let start = try { address.find(";base64,")? } catch { _ => 0 }
+    if !address.starts_with("data:") || start == 0 { fail BadRequest { why: "a picture must come in the request itself, as data:image/png;base64,..." } }
+    let file = std.enc.base64_decode_vec(std.bytes.of_str(address[start + 8..]), .Standard) catch { std.Malformed { .. } => fail BadRequest { why: "a picture is not valid base64" } }
+    // Only its size is needed here. A conversation comes with all its pictures each time, and most were looked at before.
+    let head = image.inspect(file, image.Caps.default()) catch {
+        image.Error.PixelLimit { w, h } => fail BadRequest { why: "a picture of $w x $h is too big" },
+        _ => fail BadRequest { why: UNREADABLE },
+    }
+    let (w, h) = (head.w.to_u64(), head.h.to_u64())
+    if w == 0 || h == 0 || w > 200 * h || h > 200 * w { fail BadRequest { why: "a picture is too narrow" } }
+    let (wide, high) = seen_size(w, h, MOST_SEEN)
+    p.mark(t, marks.seen)
+    let s = Shown { from: p.tokens.len(), wide, high, number: std.hash.fnv1a(file), file, picture: .None, seen: [] }
+    for i in 0..wide * high { p.tokens.push(s.token(i)) }
+    p.shown.push(move s)
+    p.tokens.push(marks.saw)
 }
 
 /// Writes a value as Python does, with a space after each comma and colon. The model learned with tools that were written like that.
@@ -60,6 +80,25 @@ fn spaced_text(v: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } 
     out.to_str()?
 }
 
+/// Writes a message that may have pictures.
+fn Page.write(mut p: Page, t: Tokenizer, marks: Marks, message: std.json.Cursor, sees: bool) fails { std.json.Bad, BadRequest } {
+    let .Some(found) = message.opt_field("content")? else { return }
+    let c = found
+    if c.kind()? == .Str {
+        p.text.push(c.as_str()?)
+        return
+    }
+    while c.next_elem()? is .Some(part) {
+        let kind = if part.kind()? == .Str { "" } else { part.str_or("type", "text")? }
+        if kind == "" { p.text.push(part.as_str()?) } else if kind == "text" { p.text.push(part.str_or("text", "")?) } else if kind == "image_url" && sees {
+            let .Some(at) = part.opt_field("image_url")? else { fail BadRequest { why: "a picture has no image_url" } }
+            p.show(t, marks, if at.kind()? == .Str { at.as_str()? } else { at.str_or("url", "")? })?
+        } else {
+            fail BadRequest { why: if kind == "image_url" { "this model has no `pictures` in the list of models, so it only reads text" } else { "a message has a part of type $kind, which this server can't read" } }
+        }
+    }
+}
+
 /// The text of a message: a string, or a list of parts.
 fn content(message: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadRequest } {
     let .Some(found) = message.opt_field(key)? else { return "" }
@@ -78,8 +117,8 @@ fn content(message: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadR
 
 const HOW_TO_CALL: str = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
 
-/// The conversation of a request as tokens, up to where the answer starts, and whether it starts with thoughts.
-pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor) -> (Vec<u32>, bool) fails { std.json.Bad, std.Malformed, BadRequest } {
+/// The conversation of a request as tokens, up to where the answer starts, whether it starts with thoughts, and its pictures, if the model `sees`.
+pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor, sees: bool) -> (Vec<u32>, bool, Vec<Shown>) fails { std.json.Bad, std.Malformed, BadRequest } {
     let (wants, asked): (Option<bool>, Option<str>) = (.None, body.opt_str("reasoning_effort")?)
     let keep_thoughts = true
     if body.opt_field("chat_template_kwargs")? is .Some(k) {
@@ -96,7 +135,7 @@ pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor) -> (Vec<u
             other => fail BadRequest { why: "there is no reasoning effort $other" }
         }
     }
-    let p = Page { tokens: [], text: "" }
+    let p = Page { tokens: [], text: "", shown: [] }
     p.mark(t, marks.start)
     p.text.push("system\nReasoning effort is set to $effort.")
     if tools(body)? is .Some(found) {
@@ -129,8 +168,15 @@ pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor) -> (Vec<u
         p.mark(t, marks.start)
         match role {
             "system" | "developer" => p.text.push("system\n${content(m, "content")?}")
-            "user" => p.text.push("user\n${content(m, "content")?}")
-            "tool" => p.text.push("tool\n${content(m, "content")?}\n")
+            "user" => {
+                p.text.push("user\n")
+                p.write(t, marks, m, sees)?
+            }
+            "tool" => {
+                p.text.push("tool\n")
+                p.write(t, marks, m, sees)?
+                p.text.push("\n")
+            }
             "assistant" => {
                 p.text.push("assistant\n")
                 p.mark(t, marks.think)
@@ -146,7 +192,7 @@ pub fn write_prompt(t: Tokenizer, marks: Marks, body: std.json.Cursor) -> (Vec<u
     p.text.push("assistant\n")
     p.mark(t, marks.think)
     if effort == "off" { p.mark(t, marks.thought) }
-    (p.tokens, effort != "off")
+    (p.tokens, effort != "off", p.shown)
 }
 
 /// The tools of a request, if it has any and wants them used.

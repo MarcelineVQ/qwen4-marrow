@@ -83,6 +83,19 @@ The `id` is the model's name in `models.toml`:
       }
     }
 
+## Pictures
+
+The server can read pictures too: PNG, JPEG, WebP, GIF (its first image) and BMP. The model has a third file for that, 0.9 GB:
+
+    curl -fL -C - --create-dirs --output-dir models -O https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf
+
+Write its path under the model's in `models.toml`, and in Pi's list change `"input"` to `["text", "image"]`:
+
+    pictures = "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"
+
+This part only comes to the card while it looks at a new picture, one layer at a time, so it doesn't take the room of many experts. A picture then stays in the conversation as one token for each 32 x 32 pixels, at most 4,096;
+bigger ones are made smaller. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
+
 ## Speed
 
 Every engine did the same long coding task on [our machine](#the-machine): writing a small database in Python with the coding agent [Pi](https://github.com/earendil-works/pi), in five stages, with thinking, tools, and
@@ -221,6 +234,7 @@ Every layer is compared with a slow, exact version of the model in NumPy.
 | `model.blood` | the model: which programs run on what, and which experts are on the card |
 | `serve.blood`, `models.example.toml` | the server, and the models it offers |
 | `prompt.blood` | from a request to tokens, and from the model's answer to calls of tools |
+| `picture.blood`, `cuda/picture.h` | from a picture to vectors that take the place of words |
 | `talks.blood` | keeps long conversations on disk |
 | `taste.blood` | which token comes next: temperature, top-k, top-p |
 | `tokenizer.blood` | text to tokens and back |

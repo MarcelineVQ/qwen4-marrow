@@ -68,7 +68,7 @@ fn small_words() -> (Tokenizer, std.bytes.Bytes) fails { ModelError } {
         t.bytes[seen(b).to_u64()] = b.to_u8()
         t.single.push(b.to_u32())
     }
-    for s in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "ab", "abc", "bc"] { names.push(s.clone()) }
+    for s in ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "ab", "abc", "bc", "<|vision_start|>", "<|vision_end|>"] { names.push(s.clone()) }
     for i in 0..names.len() {
         file.push_u64_le(names[i].len())
         t.at.push(file.len())
@@ -83,7 +83,7 @@ fn small_words() -> (Tokenizer, std.bytes.Bytes) fails { ModelError } {
 }
 
 fn asked_with(t: Tokenizer, marks: Marks, messages: str) -> Vec<u32> fails { std.json.Bad, std.Malformed, BadRequest } {
-    write_prompt(t, marks, std.json.Cursor.new(std.bytes.of_str("{\"messages\":[$messages]}")))?.0
+    write_prompt(t, marks, std.json.Cursor.new(std.bytes.of_str("{\"messages\":[$messages]}")), false)?.0
 }
 
 test "an answer that comes back is known in the tokens that the model wrote" {
@@ -131,4 +131,38 @@ test "a call that is not one stays text" {
     assert h.text == "a<tool_call>b</tool_call>" && h.calls.is_empty()
     // Cut off in a call.
     assert sent_back(t, marks, file.view_of(), body, [marks.thought, 97, marks.call, 98]).is_none()
+}
+
+/// A message with a picture of one color, 96 x 64, which becomes 10 x 7 tokens.
+fn with_picture(color: u8) -> str fails { image.Error } {
+    let file = image.png_encode(image.Image { w: 96, h: 64, pixels: Vec.filled(96 * 64 * 4, color) })?
+    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"abc\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,${std.enc.base64_str(file, .Standard)}\"}},{\"type\":\"text\",\"text\":\"abc\"}]}"
+}
+
+test "a picture has tokens of its own, and is found after an answer that got longer" {
+    let (t, file) = small_words()?
+    let marks = Marks.of(t)?
+    let first = "{\"role\":\"user\",\"content\":\"abc\"}"
+    let past = asked_with(t, marks, first)?
+    for i in [97u32, 265, marks.thought, 97, 265] { past.push(i) }
+    let messages = "$first,{\"role\":\"assistant\",\"content\":\"abc\",\"reasoning_content\":\"abc\"},${with_picture(200)?},${with_picture(90)?}"
+    let body = std.json.Cursor.new(std.bytes.of_str("{\"messages\":[$messages]}"))
+    let (prompt, _, shown) = write_prompt(t, marks, body, true)?
+    assert shown.len() == 2 && shown[0].wide == 10 && shown[0].high == 7
+    for s in shown {
+        assert prompt[s.from - 1] == marks.seen && prompt[s.end()] == marks.saw
+        for i in 0..70u64 { assert prompt[s.from + i] == s.token(i) && s.token(i) >= PICTURED }
+    }
+    assert shown[0].token(0) != shown[1].token(0) && shown[0].token(0) != shown[0].token(1)
+    let own = in_own_words(t, marks, file.view_of(), body, prompt, past)
+    assert own.len() == prompt.len() + 2
+    let before = shown[1].from
+    find_shown(mut shown, own)
+    assert shown[1].from == before + 2 && own[shown[0].from] == shown[0].token(0) && own[shown[1].from] == shown[1].token(0)
+    // Without a picture part it is refused, and so is one that has to be fetched.
+    let blind: Option<(Vec<u32>, bool, Vec<Shown>)> = try write_prompt(t, marks, body, false)
+    assert blind.is_none()
+    let far = std.json.Cursor.new(std.bytes.of_str("{\"messages\":[${with_picture(1)?.replace("data:image/png;base64,", "https://a.b/")}]}"))
+    let fetched: Option<(Vec<u32>, bool, Vec<Shown>)> = try write_prompt(t, marks, far, true)
+    assert fetched.is_none()
 }
