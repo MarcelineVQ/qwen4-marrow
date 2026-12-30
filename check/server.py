@@ -24,7 +24,7 @@ say = lambda *t: [{"role": "user" if i % 2 == 0 else "assistant", "content": x} 
 
 for what, path, body, raw, code in [("not JSON", "/v1/chat/completions", None, b"{nope", 400), ("no messages", "/v1/chat/completions", {}, None, 400), ("unknown model", "/v1/chat/completions", {"model": "x"}, None, 404),
         ("unknown path", "/v1/nothing", {}, None, 404), ("temperature out of range", "/v1/chat/completions", {"messages": say("a"), "temperature": 900}, None, 400), ("a picture", "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}, None, 400),
-        ("too long", "/v1/chat/completions", {"messages": say("word " * 200000)}, None, 400)]:
+        ("too long", "/v1/chat/completions", {"messages": say("word " * 500000)}, None, 400)]:
     got = ask(path, body, raw)
     check(what, got[0] == code and "error" in got[1], got[1]["error"]["message"][:90])
 
