@@ -166,3 +166,80 @@ test "a picture has tokens of its own, and is found after an answer that got lon
     let fetched: Option<(Vec<u32>, bool, Vec<Shown>)> = try write_prompt(t, marks, far, true)
     assert fetched.is_none()
 }
+
+/// The arguments of a call that comes `step` bytes at a time, joined.
+fn in_pieces(body: std.json.Cursor, wrote: str, step: u64) -> str fails { std.json.Bad, std.NotFound } {
+    let (c, all, joined, at) = (Call.new(), std.bytes.of_str(wrote), "", 0u64)
+    while at < all.len() {
+        at = std.num.min(at + step, all.len())
+        joined.push(c.hear(body, all[..whole(all[..at])]))
+    }
+    let .Some((name, arguments)) = read_call(body, wrote)? else { fail std.NotFound {} }
+    assert c.name == name && joined == c.sent
+    // Nothing that was sent has to be taken back, and without the last piece it is never whole.
+    assert arguments.starts_with(joined) && !is_json(joined)
+    joined.push(c.rest(arguments))
+    assert joined == arguments
+    joined
+}
+
+test "the pieces of a call are together what it would be in one" {
+    let request = r#"{"tools":[{"type":"function","function":{"name":"put","parameters":{"properties":{"path":{"type":"string"},"text":{"type":"string"},"lines":{"type":"integer"}}}}}]}"#
+    let body = std.json.Cursor.new(std.bytes.of_str(request))
+    for wrote in [
+        "\n<function=put>\n<parameter=path>\n5\n</parameter>\n<parameter=lines>\n12\n</parameter>\n<parameter=text>\nif \"a\":\n\t€ 😀 \\n\n\n</parameter>\n</function>\n",
+        "\n<function=put>\n</function>\n",
+        "\n<function= put >\n<parameter=lines>\nmany\n</parameter>\n<parameter=other>\n{\"a\": [1]}\n</parameter>\n</function>\n",
+        // Marks inside of a text, line breaks at its ends, and none at all.
+        "<function=put><parameter=text>\n\n\na </parameter> b\n</parameter>\n c </parameter\n</para\n</parameter>\n<parameter=path></parameter></function>",
+        "<function=put><parameter=text>\n</parameter><parameter=path>\n\n</parameter><parameter=lines>\n</parameter></function>",
+        // Not closed, closed but with something behind it, and a parameter without its end.
+        "<function=put>\n<parameter=text>\nabc\n</function>\n",
+        "<function=put>\n<parameter=text>\nabc\n</parameter> d\n<parameter=path>\ne\n</parameter> f",
+        "<function=put>\n<parameter=text>\nabc\n</parameter>\n<parameter=pa",
+        "<function=put>\n<parameter=text>\nabc\n</parameter>  \n",
+    ] {
+        for step in [1u64, 2, 3, 7, 1000] { let _ = in_pieces(body, wrote, step)? }
+    }
+    // A long text doesn't wait for its end.
+    let c = Call.new()
+    assert c.hear(body, std.bytes.of_str("<function=put>\n<parameter=text>\nprint(1)\nprint(")) == "{\"text\":\"print(1)\\nprint("
+}
+
+test "a call is sent while it is written" {
+    let (t, file) = small_words()?
+    let marks = Marks.of(t)?
+    let body = std.json.Cursor.new(std.bytes.of_str(r#"{"tools":[{"function":{"name":"f","parameters":{"properties":{"x":{"type":"string"}}}}}]}"#))
+    let h = Heard.new(move "call", false)
+    h.pieces = true
+    let sent: Vec<str> = []
+    let wrote: Vec<u32> = [marks.call]
+    t.plain("<function=f><parameter=x>ab", mut wrote)
+    for i in wrote {
+        let piece = h.hear(t, marks, file.view_of(), body, i)
+        if !piece.is_empty() { sent.push(piece) }
+    }
+    assert sent[0] == "{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"\"}}]}"
+    assert sent[1] == "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":\\\"\"}}]}"
+    assert sent[2] == "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ab\"}}]}" && sent.len() == 3
+    assert h.hear(t, marks, file.view_of(), body, marks.called) == "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"}\"}}]}"
+    // One that breaks off, as it thinks again, doesn't become text, and the next one has a number of its own.
+    for i in wrote { let _ = h.hear(t, marks, file.view_of(), body, i) }
+    assert h.hear(t, marks, file.view_of(), body, marks.think) == "" && h.hear(t, marks, file.view_of(), body, marks.thought) == ""
+    assert h.begun == 2 && h.calls.len() == 1
+    let last = ""
+    for i in wrote { last = h.hear(t, marks, file.view_of(), body, i) }
+    assert last.contains("\"index\":2") && h.begun == 3
+    // What isn't a call is still text.
+    let other = Heard.new(move "call", false)
+    other.pieces = true
+    for i in [marks.call, 98u32] { assert other.hear(t, marks, file.view_of(), body, i) == "" }
+    assert other.hear(t, marks, file.view_of(), body, marks.called) == "{\"content\":\"<tool_call>b</tool_call>\"}"
+}
+
+test "a call that broke off can be sent back" {
+    let (t, _) = small_words()?
+    let marks = Marks.of(t)?
+    let sent = "{\"role\":\"user\",\"content\":\"abc\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\\\"ab\"}}]},{\"role\":\"tool\",\"content\":\"abc\"}"
+    assert asked_with(t, marks, sent)?.contains(marks.call)
+}

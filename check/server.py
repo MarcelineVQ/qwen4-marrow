@@ -16,7 +16,10 @@ def stream(body):
         if not line.startswith(b"data: {"): continue
         d = json.loads(line[6:])
         for c in d["choices"]:
-            text += c["delta"].get("content") or ""; thought += c["delta"].get("reasoning_content") or ""; calls += c["delta"].get("tool_calls", []); end = c["finish_reason"] or end
+            text += c["delta"].get("content") or ""; thought += c["delta"].get("reasoning_content") or ""; end = c["finish_reason"] or end
+            for piece in c["delta"].get("tool_calls", []):
+                if "id" in piece: calls.append(piece)
+                else: calls[piece["index"]]["function"]["arguments"] += piece["function"]["arguments"]
         last = d
     return text, thought, calls, end, last
 quiet = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "presence_penalty": 0, "max_tokens": 60}

@@ -196,10 +196,11 @@ fn whole(bytes: [u8]) -> u64 {
 @derive(Copy)
 enum Part { Thought, Text, Call }
 
-/// What came out so far. The calls are called `id` and their number.
-struct Heard { part: Part, id: str, bytes: std.bytes.Bytes, thought: str, text: str, calls: Vec<str> }
+/// What came out so far. The calls are called `id` and their number. With `pieces`, a call is sent while it is written: `call` is that one, and `begun`
+/// counts those that the client has heard of, also if they were never finished.
+struct Heard { part: Part, id: str, bytes: std.bytes.Bytes, thought: str, text: str, calls: Vec<str>, pieces: bool, call: Call, begun: u64 }
 
-fn Heard.new(move id: str, thinks: bool) -> Heard { Heard { part: if thinks { .Thought } else { .Text }, id, bytes: std.bytes.Bytes.new(), thought: "", text: "", calls: [] } }
+fn Heard.new(move id: str, thinks: bool) -> Heard { Heard { part: if thinks { .Thought } else { .Text }, id, bytes: std.bytes.Bytes.new(), thought: "", text: "", calls: [], pieces: false, call: Call.new(), begun: 0 } }
 
 /// Takes the whole characters out of the bytes and returns what to send, if anything. Space before the first word is left out.
 fn Heard.pass_on(mut h: Heard, all: bool) -> str {
@@ -219,26 +220,43 @@ fn Heard.pass_on(mut h: Heard, all: bool) -> str {
 /// Takes the next token of an answer and returns what to send, if anything.
 fn Heard.hear(mut h: Heard, t: Tokenizer, marks: Marks, file: [u8], body: std.json.Cursor, token: u32) -> str {
     if token == marks.think || token == marks.thought || (token == marks.call && !(h.part is .Call)) {
+        // What was sent of a call can't become text any more.
+        let open = h.call.is_open()
         let last = h.pass_on(true)
+        h.call = Call.new()
         h.part = if token == marks.think { .Thought } else if token == marks.call { .Call } else { .Text }
-        return last
+        return if open { "" } else { last }
     }
     if token == marks.called && h.part is .Call {
         let text = std.text.from_utf8_lossy(h.bytes.view_of())
         h.bytes.clear()
         h.part = .Text
+        let call = std.mem.replace(mut h.call, move Call.new())
         if (read_call(body, text) ?? .None) is .Some((name, arguments)) {
-            let call = "\"id\":\"${h.id}_${h.calls.len()}\",\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(arguments)}}"
-            let piece = "{\"tool_calls\":[{\"index\":${h.calls.len()},$call}]}"
-            h.calls.push("{$call}")
+            if call.is_open() { h.begun -= 1 }
+            let made = "\"id\":\"${h.id}_${h.begun}\",\"type\":\"function\",\"function\":{\"name\":${quoted(name)},\"arguments\":${quoted(arguments)}}"
+            let piece = if call.is_open() { more_of_call(h.begun, call.rest(arguments)) } else { "{\"tool_calls\":[{\"index\":${h.begun},$made}]}" }
+            h.calls.push("{$made}")
+            h.begun += 1
             return piece
         }
+        if call.is_open() { return "" }
         h.bytes.push_str("<tool_call>$text</tool_call>")
         return h.pass_on(true)
     }
     t.decode(file, token, mut h.bytes)
-    if h.part is .Call { "" } else { h.pass_on(false) }
+    if !(h.part is .Call) { return h.pass_on(false) }
+    if !h.pieces { return "" }
+    let was_open = h.call.is_open()
+    let new = h.call.hear(body, h.bytes.view_of()[..whole(h.bytes.view_of())])
+    if was_open { return if new.is_empty() { "" } else { more_of_call(h.begun - 1, new) } }
+    if !h.call.is_open() { return "" }
+    h.begun += 1
+    "{\"tool_calls\":[{\"index\":${h.begun - 1},\"id\":\"${h.id}_${h.begun - 1}\",\"type\":\"function\",\"function\":{\"name\":${quoted(h.call.name)},\"arguments\":${quoted(new)}}}]}"
 }
+
+/// The next piece of the arguments of a call.
+fn more_of_call(index: u64, arguments: str) -> str { "{\"tool_calls\":[{\"index\":$index,\"function\":{\"arguments\":${quoted(arguments)}}}]}" }
 
 /// The answer as a message.
 fn Heard.message(h: Heard) -> str {
@@ -449,6 +467,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     let (guessed, right, brought) = (m.guessed, m.right, m.cache.misses)
     let (dice, used) = (std.rand.seeded(taste.seed), Set.new<u32>())
     let h = Heard.new(move "call_$start", thinks)
+    h.pieces = stream
     let (few, unsure) = (Few { words: [], scores: [], least: 0.0f32 }, 0u64)
     while count < most && !v.gone && !ready(fd.borrow().raw_fd(), 0x2000, 0) {
         let draw = dice.range_f64(0.0, 1.0)
@@ -463,7 +482,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
         }
         count += 1
         if token == marks.end || token == marks.stop {
-            finish = if h.calls.is_empty() { "stop" } else { "tool_calls" }
+            finish = if h.begun == 0 { "stop" } else { "tool_calls" }
             break
         }
         let _ = used.insert(token)
@@ -472,15 +491,16 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
         if m.past.len() == m.context || count == most { break }
         few = m.next_few(file, token)?
     }
+    // It was cut off, so nobody can carry it out: what was sent of it stays unfinished, and otherwise it is text.
+    let open = h.call.is_open()
     if h.part is .Call {
-        // It was cut off, so nobody can carry it out.
         let text = std.text.from_utf8_lossy(h.bytes.view_of())
         h.bytes.clear()
         h.bytes.push_str("<tool_call>$text")
         h.part = .Text
     }
     let piece = h.pass_on(true)
-    if !piece.is_empty() { v.piece(fd, piece, "null") }
+    if !piece.is_empty() && !open { v.piece(fd, piece, "null") }
     let (read_ms, write_ms) = ((from - start).to_f64() / 1.0e6, std.num.max((std.sys.Clock.now() - from).to_f64() / 1.0e6, 0.001))
     let speed = std.f64.round(count.to_f64() * 10000.0 / write_ms) / 10.0
     let numbers = "\"usage\":{\"prompt_tokens\":${prompt.len()},\"completion_tokens\":$count,\"total_tokens\":${prompt.len() + count},\"prompt_tokens_details\":{\"cached_tokens\":$known}},\"timings\":{\"cache_n\":$known,\"prompt_n\":${prompt.len() - known},\"prompt_ms\":$read_ms,\"predicted_n\":$count,\"predicted_ms\":$write_ms,\"predicted_per_second\":$speed}"

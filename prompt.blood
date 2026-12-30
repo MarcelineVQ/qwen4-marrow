@@ -221,7 +221,10 @@ fn write_call(t: Tokenizer, marks: Marks, call: std.json.Cursor, mut p: Page) fa
     if f.opt_field("arguments")? is .Some(given) {
         // Usually it is JSON in a string.
         let inside = if given.kind()? == .Str { given.as_str()? } else { spaced_text(given)? }
-        if !inside.trim().is_empty() {
+        if !inside.trim().is_empty() && !is_json(inside.trim()) {
+            // A call that broke off comes back as it was sent. Refusing it would end the conversation.
+            p.text.push("$inside\n")
+        } else if !inside.trim().is_empty() {
             let all = std.json.Cursor.new(std.bytes.of_str(inside))
             if all.kind()? != .Object { fail BadRequest { why: "the arguments of a call are not an object" } }
             while all.next_field()? is .Some(a) {
@@ -292,3 +295,101 @@ pub fn read_call(body: std.json.Cursor, text: str) -> Option<(str, str)> fails {
     out.push_str("}")
     .Some((name, out.to_str() ?? "{}"))
 }
+
+enum Stage { Name, Between, Start, Text, Other }
+
+/// A call while the model writes it. `sent` is the start of what `read_call` will make of its arguments, as far as nothing that follows can change it.
+pub struct Call { stage: Stage, name: str, key: str, at: u64, sent: str }
+
+pub fn Call.new() -> Call { Call { stage: .Name, name: "", key: "", at: 0, sent: "" } }
+
+/// Whether the name is known, so that the client has heard of this call.
+pub fn Call.is_open(c: Call) -> bool { !(c.stage is .Name) }
+
+/// How far a value goes for sure, and whether it ends there. The rule is that of `read_call`: only a `</parameter>` that the next parameter or the end
+/// follows closes it, but if none does, the last one. So what comes after any of them has to wait.
+fn value_end(rest: str) -> (u64, bool) {
+    let (end, search) = (rest.len(), 0u64)
+    while (try rest.find_from("</parameter>", search)) is .Ok(c) {
+        let after = rest[c + 12..].trim_start()
+        end = c
+        if after.starts_with("<parameter=") || after.starts_with("</function>") { return (c, true) }
+        if "<parameter=".starts_with(after) || "</function>".starts_with(after) { return (c, false) }
+        search = c + 12
+    }
+    if end == rest.len() {
+        // The start of one may be there already.
+        for n in 1..12u64 {
+            if n <= rest.len() && rest.ends_with("</parameter>"[..n]) { end = rest.len() - n }
+        }
+    }
+    (end, false)
+}
+
+fn json_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+/// Takes all of the call so far, in whole characters, and returns what is new of its arguments.
+pub fn Call.hear(mut c: Call, body: std.json.Cursor, text: [u8]) -> str {
+    let new = ""
+    loop {
+        // Not text: the rest comes at the end, from `read_call`.
+        let .Ok(rest) = (try std.text.from_utf8_slice(text[c.at..])) else { break }
+        match c.stage {
+            .Name => {
+                let .Ok(start) = (try rest.find("<function=")) else { break }
+                let .Ok(end) = (try rest.find_from(">", start + 10)) else { break }
+                c.name = rest[start + 10..end].trim().clone()
+                c.at += end + 1
+                c.stage = .Between
+            }
+            .Between => {
+                let .Ok(from) = (try rest.find("<parameter=")) else { break }
+                let .Ok(named) = (try rest.find_from(">", from)) else { break }
+                c.key = rest[from + 11..named].clone()
+                c.at += named + 1
+                if wants_text(body, c.name, c.key) ?? false {
+                    new.push("${if c.sent.is_empty() && new.is_empty() { "{" } else { "," }}${json_text(c.key)}:\"")
+                    c.stage = .Start
+                } else { c.stage = .Other }
+            }
+            .Start => {
+                if rest.is_empty() { break }
+                if rest.starts_with("\n") { c.at += 1 }
+                c.stage = .Text
+            }
+            .Text => {
+                let (end, closed) = value_end(rest)
+                // The last line break doesn't belong to it.
+                let most = if end > 0 && rest[..end].ends_with("\n") { end - 1 } else { end }
+                let inside = json_text(rest[..most])
+                new.push(inside[1..inside.len() - 1])
+                if !closed {
+                    c.at += most
+                    break
+                }
+                new.push("\"")
+                c.at += end + 12
+                c.stage = .Between
+            }
+            .Other => {
+                let (end, closed) = value_end(rest)
+                if !closed { break }
+                let value = rest[..end].clone()
+                if value.starts_with("\n") { value = value[1..].clone() }
+                if value.ends_with("\n") { value = value[..value.len() - 1].clone() }
+                new.push("${if c.sent.is_empty() && new.is_empty() { "{" } else { "," }}${json_text(c.key)}:${if is_json(value) { value.trim().clone() } else { json_text(value) }}")
+                c.at += end + 12
+                c.stage = .Between
+            }
+        }
+    }
+    c.sent.push(new)
+    new
+}
+
+/// What is missing when the call is complete. If what was sent is not its start, nothing: the client then finds it unfinished and doesn't run it.
+pub fn Call.rest(c: Call, arguments: str) -> str { if arguments.starts_with(c.sent) { arguments[c.sent.len()..].clone() } else { "" } }
