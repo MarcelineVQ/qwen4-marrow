@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 stop() { echo "build.sh: $1" >&2; exit 1; }
-command -v blood >/dev/null || stop "there is no 'blood' in PATH. See https://github.com/anomalyco/blood; this was made with version 0.0.26."
+command -v blood >/dev/null || stop "there is no 'blood' in PATH. See https://github.com/anomalyco/blood; this was made with version 0.0.28."
 NVCC="${NVCC:-$(command -v nvcc || ls /opt/cuda/bin/nvcc /usr/local/cuda/bin/nvcc 2>/dev/null | head -1 || true)}"
 [ -n "$NVCC" ] || stop "there is no 'nvcc'. Install CUDA, or say where it is with NVCC=/path/to/nvcc."
 # nvcc refuses a g++ that is newer than it knows.
