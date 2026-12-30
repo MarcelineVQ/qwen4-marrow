@@ -1,6 +1,6 @@
 """Hides facts in a long text and asks a running server for them. usage: long.py FOLDER_WITH_MARKDOWN TOKENS [URL] [MODEL] [--fresh]
-With --fresh everything is read, even if the conversation is on disk: for changes to how the engine reads. Then it asks again in the same conversation, which should only read what is new."""
-import json, pathlib, sys, time, urllib.request
+With --fresh everything is read, even if the conversation is on disk: for changes to how the engine reads. Then it asks for three longer answers in the same conversation, which should only read what is new."""
+import json, pathlib, sys, time, urllib.error, urllib.request
 fresh = "--fresh" in sys.argv
 if fresh: sys.argv.remove("--fresh")
 folder, tokens = sys.argv[1], int(sys.argv[2])
@@ -10,7 +10,8 @@ size = int(tokens * 3.6)
 def ask(messages, most):
     body = {"messages": messages, "max_tokens": most, "temperature": 0, "presence_penalty": 0, "cache_prompt": not (fresh and len(messages) == 1), "chat_template_kwargs": {"enable_thinking": False}} | ({"model": sys.argv[4]} if len(sys.argv) > 4 else {})
     start = time.time()
-    r = json.load(urllib.request.urlopen(urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode()), timeout=1200))
+    try: r = json.load(urllib.request.urlopen(urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode()), timeout=1200))
+    except urllib.error.HTTPError as e: sys.exit(e.read().decode())
     u, t = r["usage"], r["timings"]
     print(f"{u['prompt_tokens']} tokens, {u['prompt_tokens_details'].get('cached_tokens', 0)} known: read in {t['prompt_ms'] / 1000:.1f} s, wrote {u['completion_tokens']} at {t['predicted_per_second']:.1f} a second, {time.time() - start:.1f} s in all", flush=True)
     return r["choices"][0]["message"]["content"]
@@ -23,6 +24,8 @@ talk = [{"role": "user", "content": text + "\n\nThree facts in the text above ha
 said = ask(talk, 200)
 found = [word in said for *_, word in facts]
 print("found:", found, repr(said[:300]))
-talk += [{"role": "assistant", "content": said}, {"role": "user", "content": "Now write about 200 words on what the text is about."}]
-print(repr(ask(talk, 300)[:300]))
+for wish in ("Now write about 600 words on what the text is about.", "Write a small program in the language of the text that counts how often each word comes up in a file, with comments.", "Write a short story about the lighthouse keeper, about 600 words."):
+    talk += [{"role": "assistant", "content": said}, {"role": "user", "content": wish}]
+    said = ask(talk, 900)
+    print(repr(said[:200]), flush=True)
 sys.exit(not all(found))
