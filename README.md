@@ -16,7 +16,7 @@ You need:
 
 - Linux and an NVIDIA card with 12 GB. Only an RTX 3060 has been tried. About 11 GB of its memory should be free, so close games and other models.
 - 16 GB of memory, and an SSD with 24 GB of room for the model, or 25 GB if it should also read pictures.
-- [Blood](https://github.com/anomalyco/blood) 0.0.26, with `blood` in your `PATH`. It changes quickly, so another version may not build this.
+- [Blood](https://github.com/anomalyco/blood) 0.0.28, with `blood` in your `PATH`. It changes quickly, so another version may not build this.
 - Clang 16 or newer, which Blood uses, but not 23.1.0 to 23.1.6: those get some loops wrong, and Blood warns about them. `BLOOD_CC` chooses another one.
 - CUDA 13 with `nvcc`, and g++ 15.
 - The internet for the first build, as Blood then gets the four small packages that this uses.
