@@ -5,7 +5,7 @@
 namespace qwen4
 
 const HEAD_ROOM: u64 = 65536
-const BODY_ROOM: u64 = 33554432
+const BODY_ROOM: u64 = 134217728
 
 /// A model that can be chosen: a section of the list, `[name]`, with `model = PATH` and settings like those of the command line without the dashes.
 /// `pictures` is the path of the model's picture part, if it should see. `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
@@ -417,9 +417,11 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
             std.sys.Stdio.eprintln("${p.name}: read ${at - known} of ${prompt.len() - known} tokens, then nobody listened any more")
             return
         }
-        let end = std.num.min(at + STEP, prompt.len() - 1)
-        m.coming = prompt[end..std.num.max(end, std.num.min(end + STEP, prompt.len() - 1))].to_vec()
+        let end = std.num.min(at + stride(at), prompt.len() - 1)
+        m.coming = prompt[end..std.num.max(end, std.num.min(end + stride(end), prompt.len() - 1))].to_vec()
         let _ = m.read(file, prompt[at..end])?
+        // A comment, which programs leave out. Some hang up if they hear nothing for 5 minutes, and more than 300,000 tokens take longer.
+        if stream { v.send(fd, ": reading\n\n") }
         at = end
         // Not saved to the disk before all is read, as the card would wait for that: about 7% of a long read. Only a crash loses it.
         if remembers && at + 1 < prompt.len() {

@@ -15,9 +15,16 @@ const GATHER: u64 = 2
 const SWEEP: u64 = 4
 /// So many sweeps go through a layer before the next layer starts, so that its experts have to come only once for all of them.
 const LONG: u64 = 8
-pub const CONTEXT: u64 = 196608
+/// `kernels.cu` has a quarter of it as `MOST_BLOCKS`.
+pub const CONTEXT: u64 = 409600
+/// Up to here a conversation has programs that take less of the card. The places for experts are so that at least this much fits, if that is possible.
+const NEAR: u64 = 196608
 /// Most tokens in one step.
-pub const STEP: u64 = BATCH * SWEEP * LONG
+const STEP: u64 = BATCH * SWEEP * LONG
+/// From here on steps are half as long. They borrow less room then, and three layers of experts still fit beside the conversation.
+const FAR: u64 = 262144
+/// Most tokens in the step after `past` tokens. The room that is free has no say in it, so that the same text always gives the same answer.
+pub fn stride(past: u64) -> u64 { if past + STEP > FAR { STEP / 2 } else { STEP } }
 /// What full attention keeps comes in pieces for so many tokens. They start at the end of the memory of the experts and take more of it as the
 /// conversation grows. `kernels.cu` has the same numbers.
 const PIECE: u64 = 4096
@@ -348,7 +355,7 @@ fn known(kind: u32) -> bool {
 
 /// Every program that the model uses.
 pub fn programs() -> Vec<str> {
-    let out: Vec<str> = ["digits", "choose_digits", "route", "pour", "level", "low", "low_few", "mix", "add_shares", "conv", "one_long", "delta", "settle", "keep", "attend_many", "pool", "tail", "turn_pairs", "score_few", "score_blocks", "best_blocks", "best_few", "best_words", "choose", "gated", "join", "join_few", "join_shared", "moved", "attend_part", "attend_join", "beside", "surest", "let_in", "recall"]
+    let out: Vec<str> = ["digits", "choose_digits", "route", "pour", "level", "low", "low_few", "mix", "add_shares", "conv", "one_long", "delta", "settle", "keep", "attend_many", "pool", "tail", "turn_pairs", "score_few", "score_blocks", "best_blocks", "best_few", "best_blocks_far", "best_few_far", "best_words", "choose", "gated", "join", "join_few", "join_shared", "moved", "attend_part", "attend_join", "beside", "surest", "let_in", "recall"]
     for name in picture_programs() { out.push(name.clone()) }
     for k in ARRANGED { out.push("arrange_$k") }
     for k in KINDS { for what in ["mul", "few", "many", "each", "quick", "ahead", "both", "quick_512", "own", "own_512", "widen", "pick"] { out.push("${what}_$k") } }
@@ -577,10 +584,10 @@ pub fn Model.load(file: [u8], info: gguf.Info, bits: u64) -> Model needs { Gpu }
     let sorted = sizes_of.clone()
     sorted.sort()
     let small = sorted[LAYERS / 2 - 1]
-    let (_, most) = Desk.lay(0, STEP)
+    let ((_, most), (_, half)) = (Desk.lay(0, STEP), Desk.lay(0, STEP / 2))
     // Two layers of experts of each size, and what a long text borrows, stay out of the conversation's reach.
     let least = 2 * EXPERTS * (small + slot) + most
-    if small < slot && room < least + CONTEXT / PIECE * piece_all(bits) {
+    if small < slot && room < least + NEAR / PIECE * piece_all(bits) {
         small = slot
         least = 2 * EXPERTS * slot + most
     }
@@ -589,7 +596,8 @@ pub fn Model.load(file: [u8], info: gguf.Info, bits: u64) -> Model needs { Gpu }
     let slots = std.num.min(LAYERS * EXPERTS, places(small, slot, room))
     let bytes = slots / 2 * (small + slot) + slots % 2 * small
     if bytes < least + piece_all(bits) { fail ModelError { why: "the card has no room for experts" } }
-    let context = std.num.min(CONTEXT, (bytes - least) / piece_all(bits) * PIECE)
+    let context = (bytes - least) / piece_all(bits) * PIECE
+    if context >= FAR { context = std.num.min(CONTEXT, (bytes - least + most - half) / piece_all(bits) * PIECE) }
     let cache = Cache.new(slots, small, slot, small_ones, bits)?
     let (listed, places) = (Gpu.reserve(LIST)?, Gpu.reserve(CONTEXT * 3 * 4)?)
     Gpu.clear(listed, LIST)?
@@ -996,7 +1004,7 @@ fn Attention.run(a: Attention, d: Desk, cells: (u64, u64, u64), past: u64, n: u6
             let (queries, few) = (d.k + at * 512 * 4, n <= FEW)
             Gpu.run("turn_pairs", ((some + 1) / 2, 1), 256, [queries, d.v + at * 512 * 4, past + at, some, d.places])?
             Gpu.run(if few { "score_few" } else { "score_blocks" }, (((past + at + some) / 4 + 511) / 512, if few { (some + 1) / 2 } else { (some + 7) / 8 }), 256, [d.fit, queries, block_keys, past + at, some])?
-            Gpu.run(if few { "best_few" } else { "best_blocks" }, (some, 1), 512, [picked + at * blocks * 4, d.fit, past + at, blocks])?
+            Gpu.run("${if few { "best_few" } else { "best_blocks" }}${if past + at + some > NEAR { "_far" } else { "" }}", (some, 1), 512, [picked + at * blocks * 4, d.fit, past + at, blocks])?
             at += some
         }
     }
@@ -1327,8 +1335,9 @@ pub fn Model.read(mut m: Model, file: [u8], tokens: [u32]) -> Vec<f32> needs { G
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < tokens.len() {
-        let end = std.num.min(at + m.batch * SWEEP * LONG, tokens.len())
-        if end < tokens.len() { m.coming = tokens[end..std.num.min(end + m.batch * SWEEP * LONG, tokens.len())].to_vec() }
+        let (past, most) = (m.past.len(), m.batch * SWEEP * LONG)
+        let end = std.num.min(at + std.num.min(most, stride(past)), tokens.len())
+        if end < tokens.len() { m.coming = tokens[end..std.num.min(end + std.num.min(most, stride(past + end - at)), tokens.len())].to_vec() }
         scores = m.step(file, tokens[at..end])?
         m.tracing = false
         at = end

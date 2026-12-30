@@ -1519,7 +1519,9 @@ PROGRAM tail(Args p) {
     F(0)[((N(2) + i) & 3) * 128 + TID] = F(1)[(int64_t) i * 128 + TID];
 }
 // How well blocks fit tokens: the sum of 4 heads' scores, without those below 0, with the tensor cores.
-#define MOST_BLOCKS 49152
+// `CONTEXT / 4` of `model.blood`. Up to `NEAR_BLOCKS`, programs with less shared memory choose among them, as more of their groups fit on the card at once.
+#define MOST_BLOCKS 102400
+#define NEAR_BLOCKS 49152
 // Queries as the tensor cores want them, turned by their position, once for all groups. A tile has the 4 heads of 2 tokens; each number is a rounded one and a rest.
 // 0 where to, 1 normalized queries, 2 older tokens, 3 tokens, 4 table of positions or 0. Groups: tokens / 2, 256 threads.
 #define PAIR (2 * 8 * 32)
@@ -1658,17 +1660,22 @@ static __device__ __forceinline__ void best_of(Args p, int * s, int * found, uin
         }
     }
 }
-PROGRAM best_blocks(Args p) {
+template <int MOST> static __device__ __forceinline__ void best_among(Args p) {
     __shared__ int s[32], found[2];
-    __shared__ uint32_t count[2048], more[MOST_BLOCKS / 32], same[MOST_BLOCKS / 32];
+    __shared__ uint32_t count[2048], more[MOST / 32], same[MOST / 32];
     best_of(p, s, found, count, more, same);
 }
+PROGRAM best_blocks(Args p) { best_among<NEAR_BLOCKS>(p); }
+PROGRAM best_blocks_far(Args p) { best_among<MOST_BLOCKS>(p); }
 // The same for a few tokens, 30% faster in long conversations: after the first 11 bits only those that can still be taken are looked at, mostly 500 to 3,000. If there are
 // more than fit, all are gone through as in `best_blocks`. It needs twice the shared memory, so fewer groups fit on the card at once.
 #define LISTED 4096
-PROGRAM best_few(Args p) {
-    __shared__ int s[32], found[2], listed;
-    __shared__ uint32_t count[2048], keep[MOST_BLOCKS / 32], value[LISTED];
+// Numbers of blocks are kept in 16 bits, as there is no room for more. They are in order, so all from `turn` on are those with 65,536 more.
+#define BLOCK(i) (which[i] + (MOST > 65536 && (i) >= turn ? 65536 : 0))
+template <int MOST> static __device__ __forceinline__ void best_listed(Args p) {
+    static_assert(MOST <= 131072, "a block's number has 17 bits");
+    __shared__ int s[32], found[2], listed, turn;
+    __shared__ uint32_t count[2048], keep[MOST / 32], value[LISTED];
     __shared__ uint16_t which[LISTED];
     const uint32_t * score = (const uint32_t *) p.a[1] + (int64_t) blockIdx.x * MOST_BLOCKS;
     int blocks = (N(2) + blockIdx.x + 1) / 4, budget = N(3), all = blockDim.x;
@@ -1716,13 +1723,17 @@ PROGRAM best_few(Args p) {
                 #pragma unroll
                 for (int i = 0; i < 4; i++) { uint32_t m = __ballot_sync(~0u, v[i] != ~0u && v[i] >= limit); if ((TID & 31) == 0 && w + i * warps < words) { keep[w + i * warps] = m; } }
             }
+            if (TID == 0) { turn = n; }
             __syncthreads();
             int part = (words + all - 1) / all, from = min(TID * part, words), to = min(from + part, words), a = 0;
             for (int w = from; w < to; w++) { a += __popc(keep[w]); }
             int at = sum_before(a, s);
-            for (int w = from; w < to; w++) { for (uint32_t m = keep[w]; m; m &= m - 1) { which[at++] = w * 32 + __ffs(m) - 1; } }
+            for (int w = from; w < to; w++) {
+                if (MOST > 65536 && w == 65536 / 32) { turn = at; }
+                for (uint32_t m = keep[w]; m; m &= m - 1) { which[at++] = (uint16_t) (w * 32 + __ffs(m) - 1); }
+            }
             __syncthreads();
-            for (int i = TID; i < n; i += all) { value[i] = score[which[i]]; }
+            for (int i = TID; i < n; i += all) { value[i] = score[BLOCK(i)]; }
             __syncthreads();
         }
     }
@@ -1730,8 +1741,10 @@ PROGRAM best_few(Args p) {
     for (int i = from; i < to; i++) { a += value[i] > limit; e += value[i] == limit; }
     int at = sum_before(a, s), ties = sum_before(e, s), left = budget - above;
     at += min(ties, left);
-    for (int i = from; i < to; i++) { if (value[i] > limit) { out[at++] = which[i]; } else if (value[i] == limit && ties++ < left) { out[at++] = which[i]; } }
+    for (int i = from; i < to; i++) { if (value[i] > limit) { out[at++] = BLOCK(i); } else if (value[i] == limit && ties++ < left) { out[at++] = BLOCK(i); } }
 }
+PROGRAM best_few(Args p) { best_listed<NEAR_BLOCKS>(p); }
+PROGRAM best_few_far(Args p) { best_listed<MOST_BLOCKS>(p); }
 
 // ---- Experts
 

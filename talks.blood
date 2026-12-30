@@ -6,7 +6,7 @@
 namespace qwen4
 
 /// Changes when a file would mean something else.
-const TALK_MARK: u64 = 0x36306b6c61743471
+const TALK_MARK: u64 = 0x37306b6c61743471
 const POINTS: u64 = 4
 /// The mark and the number of the model, and for each point how many tokens it has, or 0, and the sum of those.
 const HEAD: u64 = (2 + 2 * POINTS) * 8
