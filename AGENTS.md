@@ -12,3 +12,4 @@
 - Same text, same answer: a new way must give the same bits, or the user decides.
 - What helps writing is also measured on reading, and the other way round.
 - Unload the card as soon as a test is done.
+- A version is made only when something is published: `VERSION` in `main.blood`, a part in `CHANGELOG.md`, and the git tag `vX.Y.Z` on that commit of `main`. Push the tag by its name, never `--tags`.

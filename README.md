@@ -235,6 +235,8 @@ extra layer, and copying repeated text as a guess are all in NInfer too. These a
 
 Every layer is compared with a slow, exact version of the model in NumPy.
 
+What changed between versions is in [CHANGELOG.md](CHANGELOG.md); `build/qwen4-marrow --version` says which one you have.
+
 ## Files
 
 | File | What it does |
