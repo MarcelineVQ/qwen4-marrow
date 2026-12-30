@@ -217,9 +217,8 @@ pub fn Model.show(mut m: Model, move shown: Vec<Shown>) needs { Gpu } fails { Gp
     m.shown = move shown
 }
 
-/// Looks at the pictures that have tokens after the first `known`, and returns how many those are. Experts make room for that.
-pub fn Model.look_at(mut m: Model, part: [u8], info: gguf.Info, known: u64) -> u64 needs { Gpu } fails { ModelError, GpuError, BadRequest } {
-    let count: u64 = 0
+/// Looks at the next picture that has tokens after the first `known`, and says whether there was one. Experts make room for that.
+pub fn Model.look_at(mut m: Model, part: [u8], info: gguf.Info, known: u64) -> bool needs { Gpu } fails { ModelError, GpuError, BadRequest } {
     for i in 0..m.shown.len() {
         if m.shown[i].end() <= known { continue }
         m.shown[i].prepare()?
@@ -227,9 +226,9 @@ pub fn Model.look_at(mut m: Model, part: [u8], info: gguf.Info, known: u64) -> u
         let room = m.cache.lend(picture.room())?
         m.shown[i].seen = picture.see(part, info, room)?
         m.cache.open = m.cache.room
-        count += 1
+        return true
     }
-    count
+    false
 }
 
 /// Puts the vectors of pictures at `to` for those of the `n` tokens from number `from` on that are of one, `copies` of each.

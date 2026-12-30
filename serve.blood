@@ -404,8 +404,16 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     m.show(move shown)?
     let known = m.resume(prompt)?
     if pictures > 0 {
-        let from = std.sys.Clock.now()
-        let looked = m.look_at(part, gguf.inspect(part, part.len()), known) catch { BadRequest { why } => fail ModelError { why }, _ => ? }
+        let (from, info, looked) = (std.sys.Clock.now(), gguf.inspect(part, part.len()), 0u64)
+        while m.look_at(part, info, known) catch { BadRequest { why } => fail ModelError { why }, _ => ? } {
+            looked += 1
+            // Many pictures take minutes: a comment after each, as while reading.
+            if stream { v.send(fd, ": looking\n\n") }
+            if ready(fd.borrow().raw_fd(), 0x2000, 0) {
+                std.sys.Stdio.eprintln("${p.name}: looked at $looked of $pictures pictures, then nobody listened any more")
+                return
+            }
+        }
         if looked > 0 { std.sys.Stdio.eprintln("${p.name}: looked at $looked of $pictures pictures in ${(std.sys.Clock.now() - from) / 1000000} ms") }
     }
     // The next request usually starts with this whole prompt, but often not with the answer exactly as it was written. All but the last token,
