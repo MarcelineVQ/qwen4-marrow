@@ -13,6 +13,8 @@ const BENT: u64 = 4304
 const LOOKS: u64 = 27
 /// So many patches at a time go through the wide matrices.
 const SLICE: u64 = 2048
+const HALF: u64 = 4
+const FULL: u64 = 8
 /// Room for the matrices of a layer, or for the biggest one of the end.
 const LAYER_ROOM: u64 = 43000000
 
@@ -94,7 +96,7 @@ pub fn picture_programs() -> Vec<str> { ["picture_multiply", "picture_level", "p
 /// The bytes on the card that a picture needs for a while.
 pub fn Picture.room(p: Picture) -> u64 {
     let n = p.tokens() * 4
-    LAYER_ROOM + n * (2 * SEEN * 4 + 3 * 16 * 80 * 2 + 8) + SLICE * BENT * 4 + 65536
+    LAYER_ROOM + n * (SEEN * 6 + 3 * 16 * 80 * 2 + 8) + SLICE * BENT * 4 + 65536
 }
 
 fn put(file: [u8], info: gguf.Info, name: str, count: u64, mut at: u64) -> (u64, u64) needs { Gpu } fails { ModelError, GpuError } {
@@ -107,16 +109,16 @@ fn put(file: [u8], info: gguf.Info, name: str, count: u64, mut at: u64) -> (u64,
     (here, t.elem_type.to_u64())
 }
 
-/// y = bent(x * matrix + bias) + more
+/// y = bent(x * matrix + bias) + more. `how`: 1 or 2 for how to bend, `HALF` if y is in 16 bits, `FULL` if x is in 32.
 fn see_multiply(y: u64, matrix: (u64, u64), bias: u64, x: u64, n: u64, cols: u64, rows: u64, how: u64, more: u64) needs { Gpu } fails { GpuError } {
-    Gpu.run("picture_multiply", ((rows + 63) / 64, (n + 63) / 64), 128, [y, matrix.0, bias, x, n, cols, rows, matrix.1, how, more])?
+    Gpu.run("picture_multiply", ((n + 127) / 128, (rows + 127) / 128), 256, [y, matrix.0, bias, x, n, cols, rows, matrix.1, how, more])?
 }
 
 /// The vectors of a picture, `DIM` numbers for each token. `room` is memory on the card that is free until this returns.
 pub fn Picture.see(p: Picture, file: [u8], info: gguf.Info, room: u64) -> Vec<u8> needs { Gpu } fails { ModelError, GpuError } {
     let (n, at) = (p.tokens() * 4, room)
     let matrices = take(mut at, LAYER_ROOM)
-    let (x, y, heads) = (take(mut at, n * SEEN * 4), take(mut at, n * SEEN * 4), take(mut at, n * 3 * 16 * 80 * 2))
+    let (x, y, heads) = (take(mut at, n * SEEN * 4), take(mut at, n * SEEN * 2), take(mut at, n * 3 * 16 * 80 * 2))
     let (places_at, part) = (take(mut at, n * 8), take(mut at, SLICE * BENT * 4))
     let places = p.places()
     Gpu.write_u32(places_at, places)?
@@ -140,7 +142,7 @@ pub fn Picture.see(p: Picture, file: [u8], info: gguf.Info, room: u64) -> Vec<u8
         while from < n {
             let some = std.num.min(SLICE, n - from)
             Gpu.write_u32(part, p.patches(places, from, some))?
-            see_multiply(x + from * SEEN * 4, (matrix, 0), bias.0, part, some, PATCH * PATCH * 3, SEEN, 0, 0)?
+            see_multiply(x + from * SEEN * 4, (matrix, 0), bias.0, part, some, PATCH * PATCH * 3, SEEN, FULL, 0)?
             from += some
         }
         Gpu.run("picture_place", (n, 1), 128, [x, table.0, places_at, p.high * 2, p.wide * 2])?
@@ -158,17 +160,17 @@ pub fn Picture.see(p: Picture, file: [u8], info: gguf.Info, room: u64) -> Vec<u8
         let from: u64 = 0
         while from < n {
             let some = std.num.min(SLICE, n - from)
-            see_multiply(part, three, three_bias.0, y + from * SEEN * 4, some, SEEN, SEEN * 3, 0, 0)?
+            see_multiply(part, three, three_bias.0, y + from * SEEN * 2, some, SEEN, SEEN * 3, 0, 0)?
             Gpu.run("picture_turn", (some, 1), 256, [heads, part, places_at, from, n])?
             from += some
         }
-        Gpu.run("picture_look", (16, (n + 63) / 64), 128, [y, 0, n, heads])?
+        Gpu.run("picture_look", ((n + 127) / 128, 16), 256, [y, 0, n, heads])?
         see_multiply(x, out, out_bias.0, y, n, SEEN, SEEN, 0, x)?
         Gpu.run("picture_level", (n, 1), 128, [y, x, next.0, next_bias.0])?
         from = 0
         while from < n {
             let some = std.num.min(SLICE, n - from)
-            see_multiply(part, up, up_bias.0, y + from * SEEN * 4, some, SEEN, BENT, 1, 0)?
+            see_multiply(part, up, up_bias.0, y + from * SEEN * 2, some, SEEN, BENT, 1 + HALF, 0)?
             see_multiply(x + from * SEEN * 4, down, down_bias.0, part, some, BENT, SEEN, 0, x + from * SEEN * 4)?
             from += some
         }
@@ -178,7 +180,7 @@ pub fn Picture.see(p: Picture, file: [u8], info: gguf.Info, room: u64) -> Vec<u8
     let (norm, norm_bias) = (put(file, info, "v.post_ln.weight", SEEN, mut done)?, put(file, info, "v.post_ln.bias", SEEN, mut done)?)
     Gpu.run("picture_level", (n, 1), 128, [y, x, norm.0, norm_bias.0])?
     let (join, join_bias) = (put(file, info, "mm.0.weight", SEEN * 4 * SEEN * 4, mut first)?, put(file, info, "mm.0.bias", SEEN * 4, mut first)?)
-    see_multiply(x, join, join_bias.0, y, n / 4, SEEN * 4, SEEN * 4, 2, 0)?
+    see_multiply(x, join, join_bias.0, y, n / 4, SEEN * 4, SEEN * 4, 2 + HALF, 0)?
     let (last, last_bias) = (put(file, info, "mm.2.weight", SEEN * 4 * DIM, mut second)?, put(file, info, "mm.2.bias", DIM, mut second)?)
     see_multiply(y, last, last_bias.0, x, n / 4, SEEN * 4, DIM, 0, 0)?
     let out: Vec<u8> = Vec.filled(n / 4 * DIM * 4, 0u8)

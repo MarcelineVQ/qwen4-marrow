@@ -170,6 +170,7 @@ pub fn word_of(token: u32) -> u64 { if token >= PICTURED { PAD } else { token.to
 pub struct Shown { pub from: u64, pub wide: u64, pub high: u64, number: u64, file: Vec<u8>, picture: Option<Picture>, seen: Vec<u8> }
 
 pub fn Shown.end(s: Shown) -> u64 { s.from + s.wide * s.high }
+fn Shown.same(s: Shown, o: Shown) -> bool { s.number == o.number && s.wide == o.wide && s.high == o.high }
 fn Shown.token(s: Shown, i: u64) -> u32 { PICTURED | (std.hash.mix64(s.number ^ i) & 0x7fffffff).to_u32() }
 
 /// Reads the picture from its file, which may turn out to be damaged.
@@ -214,13 +215,20 @@ pub fn Model.show(mut m: Model, move shown: Vec<Shown>) needs { Gpu } fails { Gp
     m.settle()?
     m.desk.places = if shown.is_empty() { 0 } else { m.places }
     if !shown.is_empty() { Gpu.write_u32(m.places, positions(shown, CONTEXT))? }
+    // A request that was given up and comes again has pictures that were looked at, but not read yet.
+    for i in 0..shown.len() {
+        if shown[i].end() <= m.past.len() { continue }
+        for j in 0..m.shown.len() {
+            if shown[i].seen.is_empty() && shown[i].same(m.shown[j]) { shown[i].seen = std.mem.take(mut m.shown[j].seen) }
+        }
+    }
     m.shown = move shown
 }
 
 /// Looks at the next picture that has tokens after the first `known`, and says whether there was one. Experts make room for that.
 pub fn Model.look_at(mut m: Model, part: [u8], info: gguf.Info, known: u64) -> bool needs { Gpu } fails { ModelError, GpuError, BadRequest } {
     for i in 0..m.shown.len() {
-        if m.shown[i].end() <= known { continue }
+        if m.shown[i].end() <= known || !m.shown[i].seen.is_empty() { continue }
         m.shown[i].prepare()?
         let .Some(picture) = std.mem.take(mut m.shown[i].picture) else { continue }
         let room = m.cache.lend(picture.room())?
