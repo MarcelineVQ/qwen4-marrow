@@ -4,7 +4,7 @@ An inference engine for one model, Qwen4-35B-A3B, on one 12 GB NVIDIA card, writ
 Marrow is where blood is made.
 
 The model files are 23 GB, about twice what the card holds. The experts that are needed most stay on the card, the others come from the file when a word
-needs them. It has a chat, a server that works like OpenAI's, and long conversations, which it also keeps on disk.
+needs them. It has a chat, a server that works like OpenAI's, and conversations of up to 409,600 tokens, which it also keeps on disk.
 
 On an RTX 3060 it writes 133 tokens a second in a long coding session, with thinking and tools.
 
@@ -76,7 +76,7 @@ The `id` is the model's name in `models.toml`:
               "id": "Qwen4-35B-A3B",
               "reasoning": true,
               "input": ["text"],
-              "contextWindow": 196608,
+              "contextWindow": 409600,
               "maxTokens": 32768,
               "thinkingLevelMap": { "off": "off", "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh" }
             }
@@ -103,7 +103,7 @@ In Pi's list change `"input"` to `["text", "image"]`. Then attach a picture, or 
 the server doesn't fetch pictures from the web.
 
 This part only comes to the card while it looks at a new picture, one layer at a time, so it doesn't take the room of many experts. A picture then stays in the conversation as one token for each 32 x 32 pixels, at most 4,096;
-bigger ones are made smaller. Small print in a small picture can be misread; a crop or a larger picture helps. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
+bigger ones are made smaller. The first look at one takes 1.4 seconds for full HD and 0.25 for 640 x 420, when the file is in memory already. Small print in a small picture can be misread; a crop or a larger picture helps. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
 
 ## Speed
 
@@ -170,6 +170,18 @@ To change a file, the model has to quote the old text exactly, or the edit is re
 
 These are few cases, and our two runs show how far chance goes: both versions calculate the same to the last digit. Ours also keeps the presence penalty that Pi asks for inside tool calls, which NInfer
 leaves out there.
+
+### Very long conversations
+
+The coding task above stayed below 200,000 tokens. These are from another test: markdown texts with three hidden facts, one run each, 8 bits.
+
+| | 311,011 tokens | 404,624 tokens |
+|---|---|---|
+| Reading all of it, nothing known | 3 min 56 s | 5 min 4 s |
+| Writing answers of 500 to 850 words | 89 | 75 |
+| Hidden facts found | 3 of 3 | 3 of 3 |
+
+Writing is in tokens a second. It gets slower because the conversation takes the room of experts. Three facts are a small test of how well the model remembers at that length, and 16 bits have not been tried beyond 200,000 tokens.
 
 ### Why 8 bits
 
@@ -282,13 +294,22 @@ The settings are optional: `temperature`, `top-k`, `top-p`, `presence-penalty` a
 | `POST /apply-template` | the prompt that a request becomes, and its tokens |
 
 A conversation goes on where it was: only what is new is read. It has one conversation on the card, takes one request at a time,
-and is set to 196,608 tokens for now, or fewer if the card has less free memory. That is the length we have tested, not a limit of the model, which allows 1,048,576; longer ones are still to be worked on. The conversation takes the memory of experts as it grows, 48 MB for each 4,096 tokens, or 95 MB with `conversation-bits = 16`. `stop` and formats of the answer are refused.
+and can have 409,600 tokens, or fewer if the card has less free memory; a request that is too long gets an error that says how many fit. That is the most this version supports and the longest we have tested. The model itself allows 1,048,576, but on a 12 GB card a longer conversation leaves too little room for experts. The conversation takes the memory of experts as it grows, 48 MB for each 4,096 tokens, or 95 MB with `conversation-bits = 16`. `stop` and formats of the answer are refused.
+
+While it reads a long text or looks at pictures, a streamed answer gets a comment now and then, so that programs don't take it for dead.
 
 With a `FOLDER`, conversations of 8,192 tokens or more are also kept there, about 12 MB for each 1,000 tokens (23 with 16 bits), and 40 GB in all: then the ones
 that were not used for longest go. They are saved after 3 seconds of quiet, before another one takes their place, before the model is unloaded, and
-after every 32,768 tokens of a long text. Only what is new is added, and the state (66 MB) and the last piece are written again. They can go on
-from any of their last 4 points, also after a restart. Stopping the process does not save: unload first. **The files hold what was said**, so the folder is only for you. `"cache_prompt": false` in a request
+after every 32,768 tokens of a long text (16,384 in very long conversations). Only what is new is added, and the state (66 MB) and the last piece are written again. They can go on
+from any of their last 4 points, also after a restart. Stopping the process does not save: unload first. **The files hold what was said and what was in pictures**, so the folder is only for you. `"cache_prompt": false` in a request
 has everything read again.
+
+The folder also saves work when a conversation is new, but not all of it. That is so in each new session of a coding agent, whose instructions stay the same, and after it has shortened a conversation:
+
+- **A beginning that two conversations share** gets a file of its own the second time it is read, if it has 8,192 tokens or more. From then on it is loaded.
+- **What was seen in a picture** is kept as well, up to 19 MB for a page of 1280 x 1813, and 4 GB in all.
+
+In a test with 21,000 tokens, of which 14,000 were such a beginning and 4,000 two known pictures, the answer came after 9 seconds instead of 20.
 
 ## Guessing
 
