@@ -57,7 +57,7 @@ pub fn number_of(name: str, file: [u8]) -> u64 {
 
 /// The conversations with this model in `folder`. Files without a point are left out; they go when room is needed.
 pub fn Talks.open(folder: str, model: u64, shape: Shape) -> Talks needs { std.sys.Fs } fails { std.sys.IoError } {
-    let t = Talks { folder: folder.clone(), model, shape, all: [], now: Talk { path: "", tokens: [], points: [] }, stops: [] }
+    let t = Talks { folder: folder.clone(), model, shape, all: [], now: no_talk(), stops: [] }
     if folder.is_empty() { return t }
     if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
     for e in std.sys.Fs.list(folder)? {
@@ -112,6 +112,27 @@ pub fn Talks.stop(mut t: Talks, tokens: [u32]) needs { Gpu } fails { GpuError } 
     let state: Vec<u8> = Vec.filled(t.shape.state_bytes, 0u8)
     Gpu.read(mut state, t.shape.copy)?
     t.stops.push(Stop { count: tokens.len(), sum: sum_of(tokens), state: move state })
+}
+
+/// The end of the name of a file that has only a beginning which several conversations share. No conversation goes on in it.
+const SHARED: str = "-shared.talk"
+fn no_talk() -> Talk { Talk { path: "", tokens: [], points: [] } }
+
+/// Where `prompt` should get a file for its beginning, or 0: at the start of the message in which it stops being like another conversation, of
+/// which it has the first `same` tokens. Not if `known` tokens are there already, and not for long ones, as those are copies of a conversation.
+fn shared_end(prompt: [u32], same: u64, known: u64, worth: u64) -> u64 {
+    let at = std.num.min(same, prompt.len() - 1)
+    while at > 0 && prompt[at] != prompt[0] { at -= 1 }
+    if at >= worth && at > known + worth / 2 && at <= STEP { at } else { 0 }
+}
+
+/// Saves `kept`, for which the card has the pieces and the copy of the state, as a beginning for other conversations.
+/// ponytail: loading doesn't make the file newer, so it goes with the oldest and is made again, a second for each time
+pub fn Talks.share(mut t: Talks, kept: [u32]) needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
+    if t.folder.is_empty() { return }
+    t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}$SHARED", tokens: [], points: Vec.filled(POINTS, 0u64) }
+    defer t.now = no_talk()
+    while t.step(kept, true)? {}
 }
 
 /// Does a small part of saving `kept`, for which the card has the pieces and the copy of the state. False if there is nothing left to do. Unless
@@ -185,7 +206,7 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
             let _ = std.sys.Fs.write_at(fd, state_at(s, i), state)?
             std.sys.Fs.sync(fd, .Ordered)?
             t.point(fd, i, count)?
-            t.make_room()?
+            t.make_room(".talk", s.most)?
         }
     }
     // The experts need the memory that the system would keep the file in.
@@ -193,11 +214,11 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
     more_to_do
 }
 
-/// Deletes the files of any model that were not used for longest, until the others are small enough. Never the one in use.
-fn Talks.make_room(mut t: Talks) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Deletes the files with this ending, of any model, that are oldest, until the others are no more than `most` bytes. Never the one in use.
+fn Talks.make_room(mut t: Talks, ending: str, most: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let (files, all): (Vec<(i64, str, u64)>, u64) = ([], 0)
     for e in std.sys.Fs.list(t.folder)? {
-        if !e.name.ends_with(".talk") { continue }
+        if !e.name.ends_with(ending) { continue }
         let path = "${t.folder}/${e.name}"
         let s = std.sys.Fs.stat(path)?
         all += s.len
@@ -205,7 +226,7 @@ fn Talks.make_room(mut t: Talks) needs { std.sys.Fs } fails { std.sys.IoError } 
     }
     files.sort_by() { a, b => a.0.cmp(b.0) }
     for (_, path, size) in files {
-        if all <= t.shape.most { break }
+        if all <= most { break }
         std.sys.Fs.remove(path)?
         all -= size
         t.all.retain { a => a.path != path }
@@ -246,7 +267,7 @@ fn Talks.load(mut t: Talks, which: u64, count: u64) -> bool needs { Gpu, Pages, 
         Gpu.write(to, bytes.view_of())?
     }
     Pages.forget(fd.borrow().raw_fd())
-    t.now = move found
+    t.now = if found.path.ends_with(SHARED) { no_talk() } else { move found }
     true
 }
 
@@ -261,4 +282,29 @@ pub fn Talks.bring(mut t: Talks, mut m: Model, prompt: [u32]) needs { Gpu, Pages
     if count > m.context { return }
     m.expect_talk(count)?
     if t.load(which, count)? { m.adopt(prompt[..count])? }
+}
+
+/// All vectors of pictures together get no bigger than this on disk: about 200 large pictures.
+const SEEN_MOST: u64 = 4000000000
+
+/// The file for what the picture part with number `eyes` saw in a picture.
+fn Talks.seen_path(t: Talks, eyes: u64, s: Shown) -> str { "${t.folder}/$eyes-${s.number}-${s.wide}x${s.high}.seen" }
+
+/// Brings what was seen before in pictures that have tokens after the first `known`. After a summary, the last pictures of a conversation come again.
+pub fn Talks.recall(t: Talks, eyes: u64, mut shown: Vec<Shown>, known: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.folder.is_empty() { return }
+    for i in 0..shown.len() {
+        if shown[i].end() <= known || !shown[i].seen.is_empty() { continue }
+        let (path, size) = (t.seen_path(eyes, shown[i]), shown[i].wide * shown[i].high * DIM * 4)
+        if !std.sys.Fs.exists(path)? { continue }
+        // A file that was cut off is looked at again.
+        if std.sys.Fs.stat(path)?.len == size { shown[i].seen = std.sys.Fs.read(path)? }
+    }
+}
+
+/// Keeps what was seen in a picture.
+pub fn Talks.remember(mut t: Talks, eyes: u64, s: Shown) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.folder.is_empty() { return }
+    std.sys.Fs.write_atomic(t.seen_path(eyes, s), s.seen)?
+    t.make_room(".seen", SEEN_MOST)?
 }

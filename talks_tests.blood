@@ -233,7 +233,7 @@ fn a_life(mut t: std.Tape) -> bool {
             let talks = Talks.open("/talks", 7, shape)?
             let (all, now): (Vec<Vec<u32>>, Vec<u32>) = ([[], [], []], [])
             for _ in 0..t.pick(24) + 1 {
-                match t.pick(7) {
+                match t.pick(8) {
                     0 | 1 => {
                         for _ in 0..std.num.min(t.pick(9) + 1, 60 - now.len()) { now.push(t.pick(3).to_u32()) }
                         // A long read stops here, and goes on.
@@ -258,6 +258,13 @@ fn a_life(mut t: std.Tape) -> bool {
                     4 => {
                         show_card(now)?
                         let _ = talks.step(now, t.pick(2) == 0)?
+                    },
+                    6 => {
+                        if now.len() >= 3 {
+                            show_card(now)?
+                            talks.share(now)?
+                            if found_of(now)? != now.len() || !talks.now.path.is_empty() { return false }
+                        }
                     },
                     5 => {
                         save_all(mut talks, now)?
@@ -312,3 +319,63 @@ test "a point whose number is damaged is not offered" {
         assert found_of(first_talk())? == 0
     }
 }
+
+test "a beginning that conversations share stays, whatever they do" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, NoPages, PretendCard } {
+        std.sys.Clock.TestControl.set_step(std.time.millis(1))
+        let t = Talks.open("/talks", 7, TINY)?
+        let start = first_talk()
+        show_card(start)?
+        t.share(start)?
+        for one: u32 in 1..4 {
+            let prompt = start.clone()
+            prompt.push(100 * one)
+            let .Some((which, count)) = t.find(prompt, 0) else { fail std.Malformed { at: 0 } }
+            assert count == 6 && t.load(which, count)? && card_shows(start)?
+            // More often than there are points.
+            for more: u32 in 1..8 {
+                prompt.push(100 * one + more)
+                save_all(mut t, prompt)?
+            }
+            assert found_of(prompt)? == 14
+            // After its summary, the same conversation has another text from there on.
+            let short = start.clone()
+            short.push(7000 + one)
+            assert found_of(short)? == 6
+        }
+        assert all_right()?
+    }
+}
+
+test "where conversations part" {
+    // 9 starts a message.
+    let prompt = [9u32, 1u32, 1u32, 1u32, 9u32, 2u32, 2u32, 9u32, 3u32, 3u32]
+    assert shared_end(prompt, 9, 0, 3) == 7 && shared_end(prompt, 7, 0, 3) == 7 && shared_end(prompt, 6, 0, 3) == 4
+    // Too short, known already, or the same request again.
+    assert shared_end(prompt, 3, 0, 3) == 0 && shared_end(prompt, 9, 7, 3) == 0 && shared_end(prompt, 10, 0, 3) == 7
+}
+
+test "what was seen in a picture comes back, but not from a file that was cut off" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, NoPages, PretendCard } {
+        let t = Talks.open("", 7, TINY)?
+        t.folder = "/talks"
+        std.sys.Fs.create_dir("/talks")?
+        let seen: Vec<u8> = []
+        for i in 0..DIM * 4 * 2 { seen.push((i % 251).to_u8()) }
+        let of = picture_of(5, seen)
+        t.remember(1, of)?
+        // Another one, the same with other eyes, one that is known, and the same.
+        let shown: Vec<Shown> = [picture_of(6, []), picture_of(5, [])]
+        t.recall(2, mut shown, 0)?
+        t.recall(1, mut shown, 2)?
+        assert shown[0].seen.is_empty() && shown[1].seen.is_empty()
+        t.recall(1, mut shown, 0)?
+        assert shown[0].seen.is_empty() && shown[1].seen == seen
+        std.sys.Fs.write(t.seen_path(1, of), seen[..100].to_vec())?
+        shown = [picture_of(5, [])]
+        t.recall(1, mut shown, 0)?
+        assert shown[0].seen.is_empty()
+    }
+}
+
+fn picture_of(number: u64, seen: [u8]) -> Shown { Shown { from: 0, wide: 2, high: 1, number, file: [], picture: .None, seen: seen.to_vec() } }

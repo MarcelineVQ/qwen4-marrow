@@ -404,9 +404,11 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     m.show(move shown)?
     let known = m.resume(prompt)?
     if pictures > 0 {
-        let (from, info, looked) = (std.sys.Clock.now(), gguf.inspect(part, part.len()), 0u64)
-        while m.look_at(part, info, known) catch { BadRequest { why } => fail ModelError { why }, _ => ? } {
+        let (from, info, looked, eyes) = (std.sys.Clock.now(), gguf.inspect(part, part.len()), 0u64, number_of("pictures", part))
+        if remembers { talks.recall(eyes, mut m.shown, known) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("${p.name}: could not load a picture from $path") } }
+        while m.look_at(part, info, known)? is .Some(i) {
             looked += 1
+            if remembers { talks.remember(eyes, m.shown[i]) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("${p.name}: could not save a picture in $path") } }
             // Many pictures take minutes: a comment after each, as while reading.
             if stream { v.send(fd, ": looking\n\n") }
             if ready(fd.borrow().raw_fd(), 0x2000, 0) {
@@ -419,13 +421,14 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     // The next request usually starts with this whole prompt, but often not with the answer exactly as it was written. All but the last token,
     // so that the same request can come again.
     let at = known
+    let shared = if remembers { shared_end(prompt, same_most, known, talks.shape.worth) } else { 0 }
     while at + 1 < prompt.len() {
         // A step of a long prompt takes half a minute. What was read stays, for when the same prompt comes again.
         if ready(fd.borrow().raw_fd(), 0x2000, 0) {
             std.sys.Stdio.eprintln("${p.name}: read ${at - known} of ${prompt.len() - known} tokens, then nobody listened any more")
             return
         }
-        let end = std.num.min(at + stride(at), prompt.len() - 1)
+        let end = std.num.min(at + stride(at), if shared > at { shared } else { prompt.len() - 1 })
         m.coming = prompt[end..std.num.max(end, std.num.min(end + stride(end), prompt.len() - 1))].to_vec()
         let _ = m.read(file, prompt[at..end])?
         // A comment, which programs leave out. Some hang up if they hear nothing for 5 minutes, and more than 300,000 tokens take longer.
@@ -434,7 +437,10 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
         // Not saved to the disk before all is read, as the card would wait for that: about 7% of a long read. Only a crash loses it.
         if remembers && at + 1 < prompt.len() {
             m.keep()?
-            talks.stop(prompt[..at])?
+            // But what others share is, once.
+            if at == shared {
+                talks.share(prompt[..at]) catch { std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("${p.name}: could not save a beginning in $path"), _ => ? }
+            } else { talks.stop(prompt[..at])? }
         }
     }
     m.keep()?
