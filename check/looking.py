@@ -17,14 +17,14 @@ def ask(colours):
         "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": content}]}), {"Content-Type": "application/json"})
     return c, c.getresponse()
 
-def whole(colours, names):
+def whole(colours, names, looks=None):
     c, r = ask(colours); signs, text = 0, ""
     for line in r:
         if line.startswith(b": looking"): signs += 1
         if line.startswith(b"data: {"):
             for choice in json.loads(line[6:]).get("choices", []): text += choice["delta"].get("content") or ""
     at = [text.lower().find(n) for n in names]
-    ok = signs == len(colours) and -1 not in at and at == sorted(at)
+    ok = signs == (len(colours) if looks is None else looks) and -1 not in at and at == sorted(at)
     print("ok " if ok else "BAD", signs, "signs of life for", len(colours), "pictures;", repr(text)); return ok
 
 red, blue, green = (220, 20, 20), (20, 40, 220), (20, 170, 40)
@@ -32,4 +32,5 @@ good = whole([red, blue, green], ["red", "blue", "green"])
 c, r = ask([green, red, blue, red, green, blue])
 while not r.readline().startswith(b": looking"): pass
 r.close(); c.close()  # given up after the first picture
-sys.exit(0 if whole([blue, green, red], ["blue", "green", "red"]) and good else 1)
+# These were all looked at just now, so it needn't look again.
+sys.exit(0 if whole([blue, green, red], ["blue", "green", "red"], 0) and good else 1)
