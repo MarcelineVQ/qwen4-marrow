@@ -2,7 +2,7 @@
 
 The middle number goes up for something new, or something that you have to change on your side; the last one for fixes, speed and texts. Before 1.0.0 anything can still change.
 
-## 0.3.0, not released yet
+## 0.3.0, 2026-12-30
 
 - Conversations of up to 409,600 tokens, before 196,608. To use that in Pi, set `"contextWindow": 409600` in its `models.json`. Short conversations are as fast as before, with the same words.
 - Looking at a picture is 2.7 times faster for full HD, 2.8 times for a page of 1280 x 1813.
