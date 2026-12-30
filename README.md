@@ -15,11 +15,11 @@ It is early, and made for one machine: Linux, one card, one conversation at a ti
 You need:
 
 - Linux and an NVIDIA card with 12 GB. Only an RTX 3060 has been tried. About 11 GB of its memory should be free, so close games and other models.
-- 16 GB of memory, and an SSD with 24 GB of room for the model.
+- 16 GB of memory, and an SSD with 24 GB of room for the model, or 25 GB if it should also read pictures.
 - [Blood](https://github.com/anomalyco/blood) 0.0.26, with `blood` in your `PATH`. It changes quickly, so another version may not build this.
 - Clang 16 or newer, which Blood uses, but not 23.1.0 to 23.1.6: those get some loops wrong, and Blood warns about them. `BLOOD_CC` chooses another one.
 - CUDA 13 with `nvcc`, and g++ 15.
-- The internet for the first build, as Blood then gets the three small packages that this uses.
+- The internet for the first build, as Blood then gets the four small packages that this uses.
 
 Get this project, and run everything below in its folder:
 
@@ -33,6 +33,8 @@ The model is two files, 23 GB together. The second is its n-gram table, and both
 If the download stops, run the same command again to continue. Or, if you use Hugging Face's own program, `hf`:
 
     hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF --include "*2.6bpw*" --local-dir models
+
+To let it read pictures it needs a third file, 0.9 GB: see [Pictures](#pictures).
 
 If you have the files already, don't link them into this folder, as Blood refuses links; leave them where they are and use that path below.
 
@@ -85,13 +87,20 @@ The `id` is the model's name in `models.toml`:
 
 ## Pictures
 
-The server can read pictures too: PNG, JPEG, WebP, GIF (its first image) and BMP. The model has a third file for that, 0.9 GB:
+The server can read pictures too: PNG, JPEG, WebP, GIF (its first image) and BMP. The model has a third file for that, 0.9 GB, which the commands above don't download:
 
     curl -fL -C - --create-dirs --output-dir models -O https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-BF16.gguf
 
-Write its path under the model's in `models.toml`, and in Pi's list change `"input"` to `["text", "image"]`:
+or
+
+    hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir models
+
+Write its path under the model's in `models.toml`, and start the server again:
 
     pictures = "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"
+
+In Pi's list change `"input"` to `["text", "image"]`. Then attach a picture, or name its file and let the model open it. Other programs send pictures as OpenAI's `image_url` with the picture itself in it (`data:image/png;base64,...`);
+the server doesn't fetch pictures from the web.
 
 This part only comes to the card while it looks at a new picture, one layer at a time, so it doesn't take the room of many experts. A picture then stays in the conversation as one token for each 32 x 32 pixels, at most 4,096;
 bigger ones are made smaller. Small print in a small picture can be misread; a crop or a larger picture helps. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
