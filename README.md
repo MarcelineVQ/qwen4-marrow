@@ -8,7 +8,7 @@ needs them. It has a chat, a server that works like OpenAI's, and long conversat
 
 On an RTX 3060 it writes 133 tokens a second in a long coding session, with thinking and tools.
 
-It is early, and made for one machine: Linux, one card, one conversation at a time, text only.
+It is early, and made for one machine: Linux, one card, one conversation at a time. It reads text and pictures, and writes text.
 
 ## Start
 
@@ -94,7 +94,7 @@ Write its path under the model's in `models.toml`, and in Pi's list change `"inp
     pictures = "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"
 
 This part only comes to the card while it looks at a new picture, one layer at a time, so it doesn't take the room of many experts. A picture then stays in the conversation as one token for each 32 x 32 pixels, at most 4,096;
-bigger ones are made smaller. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
+bigger ones are made smaller. Small print in a small picture can be misread; a crop or a larger picture helps. It can't see video, and doesn't turn photos that a camera saved sideways. The chat on the command line only reads text.
 
 ## Speed
 
@@ -270,7 +270,7 @@ The settings are optional: `temperature`, `top-k`, `top-p`, `presence-penalty` a
 | `GET /slots`, `GET /health` | whether it is answering; whether it runs |
 | `POST /apply-template` | the prompt that a request becomes, and its tokens |
 
-A conversation goes on where it was: only what is new is read. It has one conversation on the card, takes one request at a time, reads only text,
+A conversation goes on where it was: only what is new is read. It has one conversation on the card, takes one request at a time,
 and is set to 196,608 tokens for now, or fewer if the card has less free memory. That is the length we have tested, not a limit of the model, which allows 1,048,576; longer ones are still to be worked on. The conversation takes the memory of experts as it grows, 48 MB for each 4,096 tokens, or 95 MB with `conversation-bits = 16`. `stop` and formats of the answer are refused.
 
 With a `FOLDER`, conversations of 8,192 tokens or more are also kept there, about 12 MB for each 1,000 tokens (23 with 16 bits), and 40 GB in all: then the ones
