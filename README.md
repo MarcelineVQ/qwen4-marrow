@@ -243,8 +243,8 @@ extra layer, and copying repeated text as a guess are all in NInfer too. These a
 - **The word table stays on the disk**, as a word needs one row of it. Together with smaller tables for choosing experts, that makes room for about 320 more experts.
 - **The conversation takes half the room.** What full attention remembers of each word is kept as 8-bit numbers with a scale for each vector, 48 instead of 95 MB for 4,096 tokens, so more experts stay
   on the card. That makes writing faster and costs no accuracy that we could measure: see [Why 8 bits](#why-8-bits).
-- **The same text gives the same answer.** With temperature 0, a long text gave the same words in every one of our runs, however much of it was still in memory. We took out a shortcut that broke this. Even the scores behind them
-  are the same to the last digit, which `check/change.py` tries.
+- **The same text gives the same answer.** With temperature 0, a long text gave the same words in every one of our runs, however much of it was still in memory. We took out a shortcut that broke this. The scores behind them can differ in the last digits when words
+  are guessed in rounds of different lengths ([Guessing](#guessing)).
 - **Any card could be behind it.** The model only talks to a small service, `Gpu`, with 15 calls. CUDA is one layer of it, and the only one so far.
 - **Saving is tested like a database.** The code that keeps conversations is run against a pretend disk that loses power at every single write.
 
@@ -341,6 +341,6 @@ measure it before, as some older SSDs read files slowly that were written long a
 
 ## Guessing
 
-The model has a small extra layer that guesses the next words. Up to 3 guesses are checked in one go with the next token, and only the right ones
-stay, so the answer is the same as without. If the last words came before in the conversation, what followed them there is the guess instead, up to 7 words. When the guesses don't pay, it stops for 32 tokens. In a token test, `64-` instead of `64`
+The model has a small extra layer that guesses the next words. It makes up to 7 guesses, as long as it is at least 80% sure that all of them together are right, and they are checked in one go with the next token.
+Only the right ones stay, so guessing doesn't change which words the model prefers. The scores can differ in the last digits, as rounds of different lengths add in another order, and where two words are almost equally likely that can tip the choice. In our accuracy test it made no difference. If the last words came before in the conversation, what followed them there is the guess instead, up to 7 words. When the guesses don't pay, it stops for 32 tokens. In a token test, `64-` instead of `64`
 goes without guesses.
