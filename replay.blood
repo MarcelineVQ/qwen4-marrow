@@ -27,11 +27,15 @@ fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last:
     let m = Model.load(file, info, bits)?
     let shape = m.shape()
     let is_new = !std.sys.Fs.exists("$folder/room")?
-    let room = if is_new { m.cache.end - m.cache.at - LEFT_FREE } else { std.num.parse_u64(std.sys.Fs.read_text("$folder/room")?)? }
+    // `limit` is for conversations without saved starts: what the card has free changes from run to run, and with it which experts are missing.
+    let fixed = if !is_new { "room" } else if std.sys.Fs.exists("$folder/limit")? { "limit" } else { "" }
+    let room = if fixed.is_empty() { m.cache.end - m.cache.at - LEFT_FREE } else { std.num.parse_u64(std.sys.Fs.read_text("$folder/$fixed")?)? }
     if !m.limit(room) { fail ModelError { why: "the card has less free memory than when this conversation was saved" } }
     shape.end = m.cache.end
     // The experts of the layer that guesses.
     while m.warm(file)? {}
+    // Two runs are only alike if this is the same.
+    std.sys.Stdio.eprintln("room for ${m.cache.holds.len()} experts in ${m.cache.end - m.cache.at} bytes")
     let (done, loaded, words, all_ns): (u64, u64, u64, u64) = (0, 0, 0, 0)
     for k in 0..turns.len() {
         let t = turns[k]

@@ -77,6 +77,8 @@ def words():
             print(f"     {k:12} {len(r):6} words, the real one is first {100 * st.mean(x[3] for x in r):.2f}% -> {100 * st.mean(x[4] for x in r):.2f}%, "
                   f"log chance {d:+.4f} (give or take {e:.4f}){'  WORSE' if d + e < 0 and len(parts) >= 10 else ''}, another one first in {100 * st.mean(x[5] for x in r):.2f}%")
             if k == "all": say(d + e >= 0, "not worse at the real words")
+    rooms = [(re.findall(r"^room for (\d+) experts", e, re.M) or ["?"])[0] for e in (ea, eb)]
+    print(f"     experts that fitted on the card: {rooms[0]} and {rooms[1]}" + ("" if rooms[0] == rooms[1] != "?" else ". NOT ALIKE or not known, so the speeds below say little"))
     (wa, ra), (wb, rb) = speeds(ea), speeds(eb)
     print("     one run each: writing " + ", ".join(f"{'all' if k == 'all' else f'{k * 50}-{k * 50 + 50}K'} {wa[k]:.0f} -> {wb[k]:.0f}" for k in wa) + f"; reading {ra:.0f} -> {rb:.0f} tokens a second")
     return same
