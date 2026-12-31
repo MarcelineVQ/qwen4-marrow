@@ -350,6 +350,8 @@ So the engine leaves out the ones that are wanted least, as long as they carry a
 | Reading, everything | 955 tokens/s | 1,026 tokens/s |
 | The real next word was the model's first choice | 94.99% | 95.02% |
 
+It also found hidden facts as well as before. In two texts of 100,000 tokens, read in 267 pieces, it answered all 60 questions about one fact, with and without leaving out experts, and of 20 that need two facts from different places 17, against 14 with all experts. With so few questions that is no sign of being better.
+
 What is left out depends on which experts are on the card at that moment, so the same text can get a slightly different answer another time. `leave-out = 0` under the model in `models.toml` turns it off, and
 other numbers up to 5 are the percentage. We only compared the answers at 0.5 and 1.
 
