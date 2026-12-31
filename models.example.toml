@@ -6,5 +6,7 @@
 model = "/path/to/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"
 # With the picture part of the model it also reads pictures.
 # pictures = "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"
+# Short texts are read about a quarter faster by leaving out experts that hardly any word wants, up to 1% of a layer's weights. 0 leaves out nothing: see "Leaving out experts" in the README.
+# leave-out = 0
 # With a copy of the model on a second SSD, the first request after loading is faster: see "A second SSD" in the README.
 # copy = "/other/ssd/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"

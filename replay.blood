@@ -14,7 +14,7 @@ struct Turn { from: u64, long: u64 }
 /// Answers turns `first` to `last`, counted from 1. If `forced`, the model gets the saved answer word by word, without guesses, and says at each what
 /// it would have written. Otherwise it writes as many words itself, as in the server. `real` is both: it gets the saved answer, but takes it in as the
 /// server does, with guesses, and only the best words leave the card. Without saved starts it goes once through the whole conversation and saves none.
-fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last: u64, forced: bool, real: bool) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { ModelError, GpuError, std.sys.IoError, std.Malformed, std.Overflow } {
+fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last: u64, forced: bool, real: bool) needs { std.sys.Env, Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { ModelError, GpuError, std.sys.IoError, std.Malformed, std.Overflow } {
     let (ids, turns): (Vec<u32>, Vec<Turn>) = ([], [])
     for t in std.sys.Fs.read_text("$folder/ids")?.split(",") { ids.push(std.num.parse_u64(t.trim())?.to_u32()) }
     for line in std.sys.Fs.read_text("$folder/turns")?.lines() {
@@ -25,6 +25,7 @@ fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last:
         turns.push(t)
     }
     let m = Model.load(file, info, bits)?
+    if std.sys.Env.var("SPARE") is .Some(part) { m.spare = std.num.parse_f64(part)?.to_f32() }
     let shape = m.shape()
     let is_new = !std.sys.Fs.exists("$folder/room")?
     // `limit` is for conversations without saved starts: what the card has free changes from run to run, and with it which experts are missing.
@@ -106,6 +107,7 @@ fn replay(file: [u8], info: gguf.Info, bits: u64, folder: str, first: u64, last:
         // Last, as this is what says that there is a start.
         std.sys.write_text("$folder/room", "$room")?
     }
+    if m.spare > 0.0f32 { std.sys.Stdio.eprintln("left out ${m.spared} missing experts, brought ${m.brought}") }
     if all_ns > 0 { std.sys.Stdio.eprintln("all: $words words at ${(words * 10000000000 / all_ns).to_f64() / 10.0} a second") }
 }
 

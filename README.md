@@ -339,6 +339,20 @@ The engine then reads two fifths of the file from the copy and the rest from the
 It is mainly for that first request. Later ones find most experts on the card or in memory, so expect little from it there. Both have to be on different disks, and the second one should not be much slower than the first, as the engine doesn't check that:
 measure it before, as some older SSDs read files slowly that were written long ago. If the copy is missing, the engine says so and goes on without it; a file that is not a copy of the model is refused.
 
+### Leaving out experts, for faster short reads
+
+When a text of 65 to 2,048 tokens is read, such as a message or what a tool gave back, much of the time goes into bringing experts that the card doesn't have, and most of those are wanted by only a few words.
+So the engine leaves out the ones that are wanted least, as long as they carry at most 1% of a layer's weights together. Longer texts and writing use all experts. In two real coding conversations (48,973 words compared):
+
+| | all experts | 1% left out |
+|---|---|---|
+| Reading, 65 to 2,048 tokens | 683 tokens/s | 869 tokens/s |
+| Reading, everything | 955 tokens/s | 1,026 tokens/s |
+| The real next word was the model's first choice | 94.99% | 95.02% |
+
+What is left out depends on which experts are on the card at that moment, so the same text can get a slightly different answer another time. `leave-out = 0` under the model in `models.toml` turns it off, and
+other numbers up to 5 are the percentage. We only compared the answers at 0.5 and 1.
+
 ## Guessing
 
 The model has a small extra layer that guesses the next words. It makes up to 7 guesses, as long as it is at least 80% sure that all of them together are right, and they are checked in one go with the next token.

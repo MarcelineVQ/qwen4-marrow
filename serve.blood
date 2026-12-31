@@ -10,7 +10,8 @@ const BODY_ROOM: u64 = 134217728
 /// A model that can be chosen: a section of the list, `[name]`, with `model = PATH` and settings like those of the command line without the dashes.
 /// `pictures` is the path of the model's picture part, if it should see, and `copy` that of a copy of the model on another disk, if there is one.
 /// `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
-pub struct Preset { pub name: str, pub path: str, pub pictures: str, pub copy: str, pub bits: u64, settings: Vec<(str, str)> }
+/// `leave-out` is how many percent of a layer's weights a read may leave out rather than wait for experts, 1 if it isn't set: `Model.least`.
+pub struct Preset { pub name: str, pub path: str, pub pictures: str, pub copy: str, pub bits: u64, pub spare: f32, settings: Vec<(str, str)> }
 
 /// The models of a TOML list, in its order.
 pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
@@ -20,6 +21,7 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
     for m in models {
         let .Table(entries) = m.value else { fail ModelError { why: "${m.key} in the list is outside of a [name]" } }
         let (path, pictures, copy, bits, settings): (str, str, str, u64, Vec<(str, str)>) = ("", "", "", 8, [])
+        let percent: f64 = 1.0
         for e in entries {
             if e.key == "model" && e.value is .Str(p) {
                 path = p.clone()
@@ -37,13 +39,18 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
                 bits = n.to_u64()
                 continue
             }
+            if e.key == "leave-out" {
+                percent = match e.value { .Int(n) => n.to_f64(), .Float(x) => x, _ => -1.0 }
+                if percent >= 0.0 && percent <= 5.0 { continue }
+                fail ModelError { why: "[${m.key}] leave-out has to be a number from 0 to 5" }
+            }
             let value = match e.value { .Int(n) => "$n", .Float(x) => "$x", _ => "" }
             let taste = Taste { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 0 }
             if !taste.set("--${e.key}", value) { fail ModelError { why: "[${m.key}] has an unknown setting or a value that doesn't fit: ${e.key}" } }
             settings.push(("--${e.key}", value))
         }
         if path.is_empty() { fail ModelError { why: "[${m.key}] has no model" } }
-        all.push(Preset { name: m.key.clone(), path, pictures, copy, bits, settings })
+        all.push(Preset { name: m.key.clone(), path, pictures, copy, bits, spare: (percent / 100.0).to_f32(), settings })
     }
     if all.is_empty() { fail ModelError { why: "the list has no models" } }
     all
@@ -584,6 +591,7 @@ fn host(p: Preset, programs_file: str, idle: u64, folder_talks: str, status: std
     let card = Card.open(std.sys.Fs.read(if p.bits == 16 { programs_file.replace(".fatbin", "-16.fatbin") } else { programs_file.clone() })?, programs())?
     provide { Cuda(card) } {
         let m = Model.load(file, info, p.bits)?
+        m.spare = p.spare
         let folder = "${std.sys.Env.var("HOME") ?? "."}/.cache/qwen4-marrow"
         let before: Vec<u8> = try { std.sys.Fs.read("$folder/experts")? } catch { std.sys.IoError { .. } => [] }
         m.remember(before)

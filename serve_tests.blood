@@ -46,6 +46,9 @@ test "the list of models" {
     assert all[0].copy.is_empty() && presets("[A]\nmodel = '/a.gguf'\ncopy = '/b/a.gguf'\n")?[0].copy == "/b/a.gguf"
     assert all[0].bits == 8 && presets("[A]\nmodel = '/a.gguf'\nconversation-bits = 16\n")?[0].bits == 16
     assert refused("[A]\nmodel = '/a.gguf'\nconversation-bits = 4\n").contains("conversation-bits")
+    assert all[0].spare == 0.01f32 && presets("[A]\nmodel = '/a.gguf'\nleave-out = 0\n")?[0].spare == 0.0f32
+    assert presets("[A]\nmodel = '/a.gguf'\nleave-out = 0.5\n")?[0].spare == 0.005f32
+    for bad in ["6", "-1", "'much'"] { assert refused("[A]\nmodel = '/a.gguf'\nleave-out = $bad\n").contains("leave-out") }
     assert refused("") == "the list has no models"
     assert refused("[A]\ntop-k = 7\n") == "[A] has no model"
     assert refused("model = '/a.gguf'\n") == "model in the list is outside of a [name]"

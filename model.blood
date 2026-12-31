@@ -135,7 +135,9 @@ pub struct Model {
     /// Tokens so far, and all of them.
     pub past: Vec<u32>,
     /// If `tracing`, the streams after both halves of every layer are kept here, for `check/reference.py`.
-    pub tracing: bool, pub trace: Vec<f32>,
+    pub tracing: bool,
+    /// A read of up to 2,048 tokens leaves out the experts that the card doesn't have and that are wanted least, up to this part of a layer's weights.
+    pub spare: f32, pub spared: u64, pub brought: u64, pub trace: Vec<f32>,
     /// How many blocks full attention looks at, and most tokens in one pass. Tests make them smaller.
     pub blocks: u64, pub batch: u64,
     /// A copy on the card of what is remembered after the first `kept` tokens, to go back there.
@@ -613,7 +615,7 @@ pub fn Model.load(file: [u8], info: gguf.Info, bits: u64) -> Model needs { Gpu }
     let cache = Cache.new(slots, small, slot, small_ones, bits)?
     let (listed, places) = (Gpu.reserve(LIST)?, Gpu.reserve(CONTEXT * 3 * 4)?)
     Gpu.clear(listed, LIST)?
-    Model { layers: move layers, embed, output, head: move head, recall: move recall, desk, cache: move cache, past: [], tops: [], row: 0, tracing: false, trace: [], blocks: BLOCKS, batch: BATCH, copy, kept: 0, heard: Gpu.reserve_here(FEW * USED * 8)?, stamp: 0, listed, context, drafter: move drafter, guessers: move guessers, last, back, asked: [], agreed: 0, guessed: 0, right: 0, gain: 0.3f32, pause: 0, coming: [], ahead: [], ahead_line: [], shown: [], places }
+    Model { layers: move layers, embed, output, head: move head, recall: move recall, desk, cache: move cache, past: [], tops: [], row: 0, tracing: false, spare: 0.0f32, spared: 0, brought: 0, trace: [], blocks: BLOCKS, batch: BATCH, copy, kept: 0, heard: Gpu.reserve_here(FEW * USED * 8)?, stamp: 0, listed, context, drafter: move drafter, guessers: move guessers, last, back, asked: [], agreed: 0, guessed: 0, right: 0, gain: 0.3f32, pause: 0, coming: [], ahead: [], ahead_line: [], shown: [], places }
 }
 
 /// Where expert `e` of layer `l` is on the card, which it is copied to if it isn't there.
@@ -1029,6 +1031,33 @@ fn Attention.run(a: Attention, d: Desk, cells: (u64, u64, u64), past: u64, n: u6
     multiply(d, d.y, a.out, d.core, n)?
 }
 
+/// Which experts of layer `l` a read does without: `join` then adds nothing for them.
+/// ponytail: it depends on what the card has, so the same text can get slightly different answers. A list of its own instead of the card's would make it repeatable.
+fn Model.least(mut m: Model, l: u64, chosen: [u32]) -> Vec<bool> needs { Gpu } fails { GpuError } {
+    let weights: Vec<f32> = Vec.filled(chosen.len(), 0.0f32)
+    Gpu.read_f32(mut weights, m.desk.weights)?
+    let (sums, all): (Vec<f32>, f32) = (Vec.filled(EXPERTS, 0.0f32), 0.0f32)
+    for i in 0..chosen.len() {
+        sums[chosen[i].to_u64()] += weights[i]
+        all += weights[i]
+    }
+    let missing: Vec<(f32, u64)> = []
+    for e in 0..EXPERTS { if sums[e] > 0.0f32 && m.cache.where[l * EXPERTS + e] == NOWHERE { missing.push((sums[e], e)) } }
+    missing.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<bool> = Vec.filled(EXPERTS, false)
+    let gone = 0.0f32
+    for (sum, e) in missing {
+        gone += sum
+        if gone > all * m.spare {
+            m.brought += 1
+        } else {
+            out[e] = true
+            m.spared += 1
+        }
+    }
+    out
+}
+
 /// Runs the experts of layer `l` for `n` tokens.
 fn Model.experts(mut m: Model, file: [u8], l: u64, n: u64) needs { Gpu, Maps } fails { GpuError } {
     let d = m.desk
@@ -1055,19 +1084,22 @@ fn Model.experts(mut m: Model, file: [u8], l: u64, n: u64) needs { Gpu, Maps } f
     let x = d.inputs
     let chosen: Vec<u32> = Vec.filled(n * USED, 0u32)
     Gpu.read_u32(mut chosen, d.chosen)?
+    let out = if m.spare > 0.0f32 && n <= BATCH * GATHER { m.least(l, chosen)? } else { Vec.filled(s.router.rows, false) }
     // All jobs, a token at an expert each, in the order of the experts.
     let next: Vec<u64> = Vec.filled(s.router.rows + 1, 0u64)
+    let left: u64 = 0
     for e in chosen {
-        next[e.to_u64() + 1] += 1
         m.cache.counts[l * EXPERTS + e.to_u64()] += 1
+        if out[e.to_u64()] { left += 1 } else { next[e.to_u64() + 1] += 1 }
     }
     for e in 0..s.router.rows {
         if next[e + 1] > 0 && m.cache.where[l * EXPERTS + e] == NOWHERE { for s in shelves { read_soon(file, s.from + e * s.each, s.each) } }
         next[e + 1] += next[e]
     }
-    let sorted: Vec<u32> = Vec.filled(chosen.len(), 0u32)
+    let sorted: Vec<u32> = Vec.filled(chosen.len() - left, 0u32)
     for i in 0..chosen.len() {
         let e = chosen[i].to_u64()
+        if out[e] { continue }
         sorted[next[e]] = i.to_u32()
         next[e] += 1
     }
