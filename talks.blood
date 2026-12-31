@@ -21,7 +21,8 @@ pub struct Shape {
     pub most: u64 = 40000000000,
 }
 
-struct Talk { path: str, tokens: Vec<u32>, points: Vec<u64> }
+/// `next` is the token that came after `tokens` when they were written, if there was one.
+struct Talk { path: str, tokens: Vec<u32>, points: Vec<u64>, next: Vec<u32> }
 
 /// What the model remembered after the first `count` tokens of a conversation, whose sum is `sum`. It becomes a point when those are on disk.
 struct Stop { count: u64, sum: u64, state: Vec<u8> }
@@ -86,7 +87,7 @@ pub fn Talks.open(folder: str, model: u64, shape: Shape) -> Talks needs { std.sy
             if points[i] > count || sum_of(tokens[..points[i]]) != part[3 + 2 * i] { points[i] = 0 }
             most = std.num.max(most, points[i])
         }
-        if most > 0 { t.all.push(Talk { path, tokens: tokens[..most].to_vec(), points: move points }) }
+        if most > 0 { t.all.push(Talk { path, tokens: tokens[..most].to_vec(), points: move points, next: [] }) }
     }
     t
 }
@@ -128,7 +129,7 @@ fn id_of(path: str) -> str {
 /// What a program calls a conversation can be any text, so files have a number made from it.
 fn id_from(key: str) -> str { if key.is_empty() { "" } else { "${std.hash.fnv1a(std.bytes.of_str(key))}" } }
 
-fn no_talk() -> Talk { Talk { path: "", tokens: [], points: [] } }
+fn no_talk() -> Talk { Talk { path: "", tokens: [], points: [], next: [] } }
 
 /// Where `prompt` should get a file for its beginning, or 0: at the start of the message in which it stops being like another conversation, of
 /// which it has the first `same` tokens. Not if `known` tokens are there already, and not for long ones, as those are copies of a conversation.
@@ -142,7 +143,7 @@ fn shared_end(prompt: [u32], same: u64, known: u64, worth: u64) -> u64 {
 /// ponytail: loading doesn't make the file newer, so it goes with the oldest and is made again, a second for each time
 pub fn Talks.share(mut t: Talks, kept: [u32]) needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
     if t.private || t.folder.is_empty() { return }
-    t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}$SHARED", tokens: [], points: Vec.filled(POINTS, 0u64) }
+    t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}$SHARED", tokens: [], points: Vec.filled(POINTS, 0u64), next: [] }
     defer t.now = no_talk()
     while t.step(kept, true)? {}
 }
@@ -162,7 +163,7 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
     // with another ID stays as well, so that each can be deleted without the other.
     let (named, shared) = (id_of(t.now.path), t.now.path.ends_with(SHARED))
     if t.now.path.is_empty() || (other && same * 4 < t.now.tokens.len() * 3) || (!shared && !named.is_empty() && named != t.id) {
-        t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}${ending_of(t.id)}", tokens: [], points: Vec.filled(POINTS, 0u64) }
+        t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}${ending_of(t.id)}", tokens: [], points: Vec.filled(POINTS, 0u64), next: [] }
         same = 0
         other = false
     } else if !shared && named != t.id {
@@ -186,6 +187,7 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
         // First the points that need what is about to change.
         for i in 0..POINTS { if t.now.points[i] > same { t.point(fd, i, 0)? } }
         t.now.tokens = kept[..same].to_vec()
+        t.now.next.clear()
     }
     let from = t.now.tokens.len()
     let more_to_do = from < kept.len() || t.stops.len() > 0
@@ -202,8 +204,8 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
         let end = std.num.min((i + 1) * s.piece, kept.len())
         let bytes: Vec<u8> = Vec.filled(s.piece_bytes, 0u8)
         // The layer that guesses remembers a token when the next one is read. So a piece that was saved when its last token was the newest has
-        // leftovers in that place, and is written again.
-        for k in (if from > 0 && from % s.piece == 0 { i - 1 } else { i })..=i {
+        // leftovers in that place, and is written again. Not if the same token came next already then.
+        for k in (if from > 0 && from % s.piece == 0 && t.now.next != kept[from..from + 1].to_vec() { i - 1 } else { i })..=i {
             Gpu.read(mut bytes, s.end - (k + 1) * s.piece_bytes)?
             let _ = std.sys.Fs.write_at(fd, piece_at(s, k), bytes)?
         }
@@ -212,6 +214,7 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
         let _ = std.sys.Fs.write_at(fd, HEAD + from * 4, more.view_of())?
         std.sys.Fs.sync(fd, .Ordered)?
         for k in kept[from..end] { t.now.tokens.push(k) }
+        t.now.next = kept[end..std.num.min(end + 1, kept.len())].to_vec()
     } else {
         // In the place of the shortest point.
         let i: u64 = 0

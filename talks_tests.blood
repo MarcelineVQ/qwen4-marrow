@@ -25,8 +25,8 @@ layer PretendCard(): Gpu {
 
 layer NoPages: Pages { fn forget(_fd: i32) {} }
 
-/// What token `i` leaves in layer `l` depends on all tokens up to it, as in the model.
-fn trace_of(tokens: [u32], i: u64, l: u64) -> u8 { (sum_of(tokens[..i + 1]) / (l * 251 + 1) % 256).to_u8() }
+/// What token `i` leaves in layer `l` depends on all tokens up to it, as in the model. Also if only the last one is a little different.
+fn trace_of(tokens: [u32], i: u64, l: u64) -> u8 { (sum_of(tokens[..i + 1]) % (256 - l)).to_u8() }
 
 fn place_of(i: u64, l: u64) -> u64 { TINY.end - (i / 4 + 1) * 12 + l * 4 + i % 4 }
 
@@ -304,6 +304,18 @@ test "a long read can go back to where it stopped on the way" {
         other.push(500)
         assert found_of(other)? == 24
         assert found_of(tokens[..20])? == 16 && found_of(tokens[..10])? == 8
+    }
+}
+
+test "a piece is written again if another token follows it than when it was saved" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, NoPages, PretendCard } {
+        let t = Talks.open("/talks", 7, TINY)?
+        let tokens: Vec<u32> = [1, 2, 3, 4, 5, 6]
+        show_card(tokens)?
+        // Only the first piece is saved when the conversation changes right after it.
+        assert t.step(tokens, true)? && t.now.tokens.len() == 4
+        save_all(mut t, [1u32, 2u32, 3u32, 4u32, 50u32, 60u32])?
+        assert found_of([1u32, 2u32, 3u32, 4u32, 50u32, 60u32])? == 6 && all_right()?
     }
 }
 

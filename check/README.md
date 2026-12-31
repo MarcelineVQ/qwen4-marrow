@@ -7,6 +7,9 @@
 - **speed:** a few answers of that conversation from saved starts, both in turns, for small gains.
 - **server:** the unit tests, the server's answers and errors, and a conversation that comes back from disk.
 
+**Speed tests through the server don't save conversations:** start `--serve` without its last argument, the folder. With a folder, the engine writes the conversation before to disk before it reads a new
+one, and that counts as reading. It made reads of 25,000 tokens look a third slower. Only a test of real use, such as the long coding task, gets a folder, and then a slow first read after a long conversation is that.
+
 What it needs in `FOLDER` stands at the top of the script. The single checks:
 
 For tests, the engine also takes tokens instead of a chat:
