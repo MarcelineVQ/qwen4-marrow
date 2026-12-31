@@ -5,3 +5,10 @@ test "the first of several files names the others" {
     assert parts("x.gguf") == ["x.gguf"]
     assert parts("x-00002-of-00003.gguf") == ["x-00002-of-00003.gguf"]
 }
+
+test "a copy gives the last 2 of every 5 MiB" {
+    let mib: u64 = 1048576
+    assert pieces_of_copy(3 * mib).is_empty()
+    assert pieces_of_copy(11 * mib) == [(3 * mib, 2 * mib), (8 * mib, 2 * mib)]
+    assert pieces_of_copy(4 * mib + 7) == [(3 * mib, mib + 7)]
+}

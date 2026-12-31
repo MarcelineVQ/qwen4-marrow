@@ -8,8 +8,9 @@ const HEAD_ROOM: u64 = 65536
 const BODY_ROOM: u64 = 134217728
 
 /// A model that can be chosen: a section of the list, `[name]`, with `model = PATH` and settings like those of the command line without the dashes.
-/// `pictures` is the path of the model's picture part, if it should see. `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
-pub struct Preset { pub name: str, pub path: str, pub pictures: str, pub bits: u64, settings: Vec<(str, str)> }
+/// `pictures` is the path of the model's picture part, if it should see, and `copy` that of a copy of the model on another disk, if there is one.
+/// `conversation-bits` is 8, or 16 to keep the conversation more exactly in twice the room.
+pub struct Preset { pub name: str, pub path: str, pub pictures: str, pub copy: str, pub bits: u64, settings: Vec<(str, str)> }
 
 /// The models of a TOML list, in its order.
 pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
@@ -18,7 +19,7 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
     let all: Vec<Preset> = []
     for m in models {
         let .Table(entries) = m.value else { fail ModelError { why: "${m.key} in the list is outside of a [name]" } }
-        let (path, pictures, bits, settings): (str, str, u64, Vec<(str, str)>) = ("", "", 8, [])
+        let (path, pictures, copy, bits, settings): (str, str, str, u64, Vec<(str, str)>) = ("", "", "", 8, [])
         for e in entries {
             if e.key == "model" && e.value is .Str(p) {
                 path = p.clone()
@@ -26,6 +27,10 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
             }
             if e.key == "pictures" && e.value is .Str(p) {
                 pictures = p.clone()
+                continue
+            }
+            if e.key == "copy" && e.value is .Str(p) {
+                copy = p.clone()
                 continue
             }
             if e.key == "conversation-bits" && e.value is .Int(n) && (n == 8 || n == 16) {
@@ -38,7 +43,7 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
             settings.push(("--${e.key}", value))
         }
         if path.is_empty() { fail ModelError { why: "[${m.key}] has no model" } }
-        all.push(Preset { name: m.key.clone(), path, pictures, bits, settings })
+        all.push(Preset { name: m.key.clone(), path, pictures, copy, bits, settings })
     }
     if all.is_empty() { fail ModelError { why: "the list has no models" } }
     all
@@ -522,14 +527,17 @@ const QUIET: u64 = 3000000000
 fn host(p: Preset, programs_file: str, idle: u64, folder_talks: str, status: std.sync.Mutex<Status>, jobs: std.sync.Channel<Job>, mut next: Option<Job>) needs { Maps, Pages, CudaSys, std.mem.Arena, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ModelError, GpuError, JoinError, std.sys.IoError, std.os.Errno, std.Malformed } {
     let start = std.sys.Clock.now()
     must_exist(p.path, "model")?
-    let map = open(p.path, "${std.sys.temp_dir()}/qwen4-header-$start")?
+    // The other disk may be gone. The model works without it.
+    let there = p.copy.is_empty() || std.sys.Fs.exists(p.copy)?
+    if !there { std.sys.Stdio.eprintln("${p.name}: goes on without the copy, there is no ${p.copy}") }
+    let map = open(p.path, "${std.sys.temp_dir()}/qwen4-header-$start", if there { p.copy } else { "" })?
     defer { let _ = try map.close() }
     let file = map.view_of()
     let info = gguf.inspect(file, file.len())
     if !info.is_ok() { fail JoinError { why: "${p.path} is not a GGUF model" } }
     // Without a picture part this is the model's file again, which costs nothing, and `part` stays empty.
     if !p.pictures.is_empty() { must_exist(p.pictures, "picture part of the model")? }
-    let part_map = open(if p.pictures.is_empty() { p.path } else { p.pictures }, "${std.sys.temp_dir()}/qwen4-pictures-$start")?
+    let part_map = open(if p.pictures.is_empty() { p.path } else { p.pictures }, "${std.sys.temp_dir()}/qwen4-pictures-$start", "")?
     defer { let _ = try part_map.close() }
     let part = if p.pictures.is_empty() { part_map.view_of()[..0] } else { part_map.view_of() }
     if !part.is_empty() && !gguf.inspect(part, part.len()).is_ok() { fail JoinError { why: "${p.pictures} is not a GGUF file" } }

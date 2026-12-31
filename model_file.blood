@@ -37,6 +37,13 @@ const PRIVATE_FIXED: i32 = 18
 
 const WILL_NEED: i32 = 3
 
+/// Of so many bytes of a model, the last `FROM_COPY` come from its copy. ponytail: a fixed share, for a second disk that is a bit slower than the
+/// first; have it set if disks differ more.
+const ROUND: u64 = 5242880
+const FROM_COPY: u64 = 2097152
+/// So many pages of a copy are compared with the model.
+const SAMPLES: u64 = 64
+
 /// Has the system start to read a part of a mapped model, so that several parts are read at the same time.
 pub fn read_soon(file: [u8], from: u64, size: u64) needs { Maps } {
     let start = from / PAGE * PAGE
@@ -125,10 +132,50 @@ fn push_table(mut out: std.bytes.Bytes, f: [u8], info: gguf.Info, moved: u64) {
     }
 }
 
+/// Which bytes of `size` come from the copy: where each piece starts, and how long it is.
+fn pieces_of_copy(size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = ROUND - FROM_COPY
+    while at < size {
+        out.push((at, std.num.min(FROM_COPY, size - at)))
+        at += ROUND
+    }
+    out
+}
+
+/// Has a part of the model come from `copy`, a copy of its first file `path` on another disk, so that both disks read at the same time.
+/// `at` is where that file is in `whole`.
+fn share(whole: [u8], at: Place, path: str, copy: str) needs { Maps, std.sys.Fs, std.mem.Arena } fails { std.sys.IoError, std.os.Errno, JoinError, std.Malformed } {
+    let other = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(copy))?
+    defer { let _ = try other.close() }
+    // Samples, as comparing all of it takes as long as reading the model.
+    let same = other.view_of().len() == at.from + at.size
+    for i in 0..SAMPLES {
+        if !same { break }
+        let from = at.size / SAMPLES * i / PAGE * PAGE
+        let long = std.num.min(PAGE, at.size - from)
+        same = other.view_of()[at.from + from..at.from + from + long] == whole[at.to + from..at.to + from + long]
+    }
+    if !same { fail JoinError { why: "$copy is not a copy of $path" } }
+    let fd = Maps.open(std.ffi.CStr.from_str(copy)?, 0)
+    if fd < 0 { fail JoinError { why: "cannot open $copy" } }
+    defer { let _ = Maps.close(fd) }
+    for (from, long) in pieces_of_copy(at.size) {
+        let got = Maps.over(whole[at.to + from..at.to + from + long], long, PROT_READ, PRIVATE_FIXED, fd, (at.from + from).to_i64())
+        if got == std.u64.MAX { fail JoinError { why: "cannot map $copy" } }
+    }
+}
+
 /// Maps the model at `path`, and the other files of it if there are any. `scratch` is where the new header is written; it is deleted at once.
-pub fn open(path: str, scratch: str) -> std.ReadMap needs { Maps, std.sys.Fs, std.mem.Arena } fails { std.sys.IoError, std.os.Errno, JoinError, std.Malformed } {
+/// `copy` is a copy of the file at `path` on another disk, or empty.
+pub fn open(path: str, scratch: str, copy: str) -> std.ReadMap needs { Maps, std.sys.Fs, std.mem.Arena } fails { std.sys.IoError, std.os.Errno, JoinError, std.Malformed } {
     let paths = parts(path)
-    if paths.len() == 1 { return std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+    if paths.len() == 1 {
+        let whole = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        errdefer { let _ = try whole.close() }
+        if !copy.is_empty() { share(whole.view_of(), Place { from: 0, to: 0, size: whole.view_of().len() }, path, copy)? }
+        return whole
+    }
     let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
     defer { maps.drain_with() { move m => let _ = try m.close() } }
     for p in paths { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p))?) }
@@ -149,5 +196,6 @@ pub fn open(path: str, scratch: str) -> std.ReadMap needs { Maps, std.sys.Fs, st
         let _ = Maps.close(fd)
         if got == std.u64.MAX { fail JoinError { why: "cannot map ${paths[i]}" } }
     }
+    if !copy.is_empty() { share(whole.view_of(), plan.places[0], path, copy)? }
     whole
 }

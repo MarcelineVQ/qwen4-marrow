@@ -34,7 +34,7 @@ pub fn main() -> u8 {
             }
             must_exist(args[0], "model")?
             if args[1] != "--tensors" && args[1] != "--tokens" { must_exist(args[1], "file with the programs for the card")? }
-            let map = open(args[0], "${std.sys.temp_dir()}/qwen4-header-${std.sys.Clock.now()}")?
+            let map = open(args[0], "${std.sys.temp_dir()}/qwen4-header-${std.sys.Clock.now()}", "")?
             defer { let _ = try map.close() }
             let file = map.view_of()
             let info = gguf.inspect(file, file.len())
@@ -77,7 +77,7 @@ fn see(part: str, programs_file: str, path: str, out: str, most: u64) needs { Ma
     let start = std.sys.Clock.now()
     let picture = Picture.of(std.sys.Fs.read(path)?, most)?
     let ready = std.sys.Clock.now()
-    let map = open(part, "")?
+    let map = open(part, "", "")?
     defer { let _ = try map.close() }
     let file = map.view_of()
     let info = gguf.inspect(file, file.len())

@@ -43,6 +43,7 @@ test "the list of models" {
     assert all[0].name == "A" && all[0].path == "/a.gguf"
     assert all[0].settings.len() == 2 && all[0].settings[0].0 == "--temperature" && all[0].settings[0].1 == "0.5" && all[0].settings[1].1 == "7"
     assert all[1].name == "B 1.5" && all[1].path == "/b.gguf"
+    assert all[0].copy.is_empty() && presets("[A]\nmodel = '/a.gguf'\ncopy = '/b/a.gguf'\n")?[0].copy == "/b/a.gguf"
     assert all[0].bits == 8 && presets("[A]\nmodel = '/a.gguf'\nconversation-bits = 16\n")?[0].bits == 16
     assert refused("[A]\nmodel = '/a.gguf'\nconversation-bits = 4\n").contains("conversation-bits")
     assert refused("") == "the list has no models"
