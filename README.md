@@ -115,6 +115,7 @@ one conversation that grows until Pi has to shorten it (compaction). That is par
 | **qwen4-marrow**, 8 bits `2e799a9`, [1% left out](#leaving-out-experts-for-faster-short-reads) | **138** | 139 | 141 | 140 | 129 | 1,004 | 945 | 0.39 s | 29 min for 216,484 | 60 of 72 | 2026-12-31 |
 | [NInfer-all](https://github.com/iamwavecut/ninfer-all) `aa3e993` | 70 | 77 | 65 | 69 | 71 | 1,368 | 755 | 0.74 s | 64 min for 244,244 | 56 of 72 | 2026-12-28 |
 | [PolyStrata](https://github.com/simplexai-labs/PolyStrata) v0.2.20-poly.16 | 58 | 77 | 63 | 54 | 40 | 723 | 523 | 3.06 s | 117 min for 345,719 | 64 of 72 | 2026-12-28 |
+| [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) `d0e0fcf`, changed by us, another model file | 47 | 46 | 48 | 50 | 46 | 1,697 | 823 | 2.07 s | 81 min for 214,536 | 62 of 72 | 2026-12-28 |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | | | | | | | | | *still to come* | | |
 
 Ours ran as `2e799a9`, shortly before 0.4.0, which writes and reads the same way. Our other numbers further down, such as `fd6bf09`, are from the time before the first release and only tell versions apart. Writing and reading are in tokens a second; 0 to 50K and so on is how long the conversation was. "Usual wait" is the middle wait for the first word after a short message. "Hidden tests" are 72 tests of the
@@ -122,24 +123,11 @@ finished program that the model never saw.
 
 - **The limit of the conversation** was 196,608 tokens for all of them. How fast ours is beyond that is [further down](#very-long-conversations).
 - **8 bits is the default** of our engine, and what ran here. With 16 bits it is slower: with the same words, 8 bits wrote about 25% faster.
-- **All of them ran the same weights** (Ora 2.6bpw, [below](#the-model)); NInfer and PolyStrata use a converted copy.
+- **All but qwen4_fast ran the same weights** (Ora 2.6bpw, [below](#the-model)); NInfer and PolyStrata use a converted copy.
+- **qwen4_fast** can't load our model file, and we can't load its: it ran its author's 3-bit one with 15.0 GB, where the others ran one with 11.9 GB, so fewer experts fit on the card. Its normal mode needs more than our 16 GB of memory, so we added a
+  switch for its low-memory mode, and its n-gram table came from the disk, which its author keeps in memory. The computer was also in use during its run. So this is how it runs on our computer, not how fast it can be. It reads long texts faster than any other engine here.
 - **The hidden tests don't rank the engines.** Two runs of older versions of ours, `83a5dd2` and `fd6bf09`, passed 60 and 55. Both started word for word the same, until a list of files showed another time of day; from there
   they went different ways. The speeds are much steadier, as they come from hundreds of answers.
-
-### qwen4_fast, which can't be compared directly
-
-| Engine | Writing | at 0 to 50K | 50 to 100K | 100 to 150K | 150 to 200K | Reading, long | Reading, 2 to 30K | Usual wait | Busy, tokens written | Hidden tests | Measured |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) `d0e0fcf`, changed by us | 47 | 46 | 48 | 50 | 46 | 1,697 | 823 | 2.07 s | 81 min for 214,536 | 62 of 72 | 2026-12-28 |
-
-This is how it runs on our computer, not how fast it can be:
-
-- **Another, larger model file:** its author's 3-bit one with 15.0 GB, where the others ran one with 11.9 GB. It can't load ours, and we can't load its. Fewer experts fit on the card that way.
-- **Its low-memory mode:** the normal one needs more than our 16 GB, so we added a switch for it.
-- **The n-gram table came from the disk**, which its author keeps in memory.
-- **The computer was in use** by its owner during the run.
-
-It reads long texts faster than any other engine here.
 
 ### Why a long coding task and not a short benchmark?
 
