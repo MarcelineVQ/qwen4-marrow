@@ -48,8 +48,10 @@ const EXPERTS: u64 = 256
 const USED: u64 = 8
 /// How many experts of the layer after the last one, which guesses tokens, are on the card. They are bigger than the others.
 const GUESSERS: u64 = 256
-/// Most guesses at a time, and how sure one must be to be worth the time of checking it.
-const GUESSES: u64 = 3
+/// Most guesses at a time. Another one is made while all before it are together at least `ON` sure, and one is worth the time of checking it
+/// while it and all before it are `SURE`. Both come from two long coding sessions.
+const GUESSES: u64 = FEW - 1
+const ON: f32 = 0.8f32
 const SURE: f32 = 0.4f32
 /// Only words with a number below this are guessed: common ones have low numbers, and comparing all takes as long as a third of a layer.
 const COMMON: u64 = 65536
@@ -1449,9 +1451,8 @@ fn Model.reach(mut m: Model, file: [u8], token: u32, few: bool) -> Vec<f32> need
         if copied.len() > 0 {
             for c in copied { all.push(c) }
         } else if m.pause > 0 { m.pause -= 1 } else {
-            for g in m.guess(file, token)? { all.push(g) }
-            // One more was made than is checked, if that wasn't sure.
-            let made = std.num.min(all.len(), GUESSES)
+            let (guesses, made) = m.guess(file, token)?
+            for g in guesses { all.push(g) }
             m.score(0.0f32 - made.to_f32() * GUESS_COST - (all.len() - 1).to_f32() * CHECK_COST)
         }
         if all.len() == 1 {
@@ -1572,11 +1573,11 @@ fn Model.follow(m: Model, d: Desk, past: u64, n: u64) needs { Gpu } fails { GpuE
 }
 
 /// Guesses the tokens after `token`, which was not read yet.
-fn Model.guess(mut m: Model, file: [u8], token: u32) -> Vec<u32> needs { Gpu, Maps } fails { GpuError } {
+fn Model.guess(mut m: Model, file: [u8], token: u32) -> (Vec<u32>, u64) needs { Gpu, Maps } fails { GpuError } {
     let (out, past, home): (Vec<u32>, u64, Desk) = ([], m.past.len(), m.desk)
-    let .Some(g) = m.drafter.clone() else { return out }
-    let .Some(a) = m.layers[LAYERS].attention.clone() else { return out }
-    if past == 0 || past + FEW > m.context { return out }
+    let .Some(g) = m.drafter.clone() else { return (out, 0) }
+    let .Some(a) = m.layers[LAYERS].attention.clone() else { return (out, 0) }
+    if past == 0 || past + FEW > m.context { return (out, 0) }
     m.cache.hold(past + FEW)?
     // The guesses may be wrong, so the layer forgets them afterwards.
     let tail = m.back
@@ -1586,7 +1587,9 @@ fn Model.guess(mut m: Model, file: [u8], token: u32) -> Vec<u32> needs { Gpu, Ma
     let (d, streams, next) = (m.desk, m.last, token)
     let common = m.output
     common.rows = COMMON
-    while out.len() < GUESSES {
+    let (made, whole) = (0u64, 1.0f32)
+    while made < GUESSES && whole >= ON {
+        made += 1
         m.guessers.now += 1
         m.embed.words(file, d, [next])?
         m.enter(g, d, streams, d.ids, past + out.len(), 1)?
@@ -1600,7 +1603,8 @@ fn Model.guess(mut m: Model, file: [u8], token: u32) -> Vec<u32> needs { Gpu, Ma
         Gpu.run("surest", (1, 1), 1024, [m.heard, d.logits, COMMON, m.stamp])?
         let said: Vec<u64> = [0, 0]
         Gpu.await(mut said, m.heard, m.stamp)?
-        if !(std.f32.from_bits((said[1] & 0xffffffff).to_u32()) >= SURE) { break }
+        whole *= std.f32.from_bits((said[1] & 0xffffffff).to_u32())
+        if !(whole >= SURE) { break }
         next = (said[0] & 0xffffffff).to_u32()
         out.push(next)
         streams = d.streams
@@ -1609,7 +1613,7 @@ fn Model.guess(mut m: Model, file: [u8], token: u32) -> Vec<u32> needs { Gpu, Ma
         m.foresee(file, more)
     }
     Gpu.copy(a.index.tail, tail, 4 * 128 * 4)?
-    out
+    (out, made)
 }
 
 /// Reads tokens and returns the scores after the last one. For `every` one of a few they stay on the card, for `next`, and `settle` has to follow.
