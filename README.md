@@ -15,7 +15,7 @@ It is early, and made for one machine: Linux, one card, one conversation at a ti
 You need:
 
 - Linux and an NVIDIA card with 12 GB. Only an RTX 3060 has been tried. About 11 GB of its memory should be free, so close games and other models.
-- 16 GB of memory, and an SSD with 24 GB of room for the model, or 25 GB if it should also read pictures.
+- 16 GB of memory, and an SSD with 24 GB of room for the model, or 25 GB if it should also read pictures. [A second SSD](#a-second-ssd-for-faster-cold-starts) can make the first request faster.
 - [Blood](https://github.com/anomalyco/blood) 0.0.28, with `blood` in your `PATH`. It changes quickly, so another version may not build this.
 - Clang 16 or newer, which Blood uses, but not 23.1.0 to 23.1.6: those get some loops wrong, and Blood warns about them. `BLOOD_CC` chooses another one.
 - CUDA 13 with `nvcc`, and g++ 15.
@@ -322,6 +322,22 @@ The folder also saves work when a conversation is new, but not all of it. That i
 - **What was seen in a picture** is kept as well, up to 19 MB for a page of 1280 x 1813, and 4 GB in all.
 
 In a test with 21,000 tokens, of which 14,000 were such a beginning and 4,000 two known pictures, the answer came after 9 seconds instead of 20.
+
+### A second SSD, for faster cold starts
+
+The first request after the model was loaded waits mostly for the disk: even a short one needs about 10 GB of experts. If you have a second SSD, put a copy of the model's file there (12 GB) and add its path under the model in `models.toml`:
+
+    copy = "/other/ssd/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf"
+
+The engine then reads two fifths of the file from the copy and the rest from the original, both at once. It is off unless you set it. On our computer, with two SATA SSDs:
+
+| first request, 872 tokens | one SSD | two SSDs |
+|---|---|---|
+| Reading, right after a cold start | 14.9 s | 9.9 s |
+| Reading, with a part of the model still in memory | 11.0 s | 6.6 s |
+
+It is mainly for that first request. Later ones find most experts on the card or in memory, so expect little from it there. Both have to be on different disks, and the second one should not be much slower than the first, as the engine doesn't check that:
+measure it before, as some older SSDs read files slowly that were written long ago. If the copy is missing, the engine says so and goes on without it; a file that is not a copy of the model is refused.
 
 ## Guessing
 
