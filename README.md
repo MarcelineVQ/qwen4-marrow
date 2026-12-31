@@ -123,7 +123,7 @@ finished program that the model never saw.
 - **The limit of the conversation** was 196,608 tokens for all of them. How fast ours is beyond that is [further down](#very-long-conversations).
 - **8 bits is the default** of our engine, and what ran here. With 16 bits it is slower: with the same words, 8 bits wrote about 25% faster.
 - **All of them ran the same weights** (Ora 2.6bpw, [below](#the-model)); NInfer and PolyStrata use a converted copy.
-- **The hidden tests don't rank the engines.** Two runs of our own engine passed 60 and 55. Both started word for word the same, until a list of files showed another time of day; from there
+- **The hidden tests don't rank the engines.** Two runs of older versions of ours, `83a5dd2` and `fd6bf09`, passed 60 and 55. Both started word for word the same, until a list of files showed another time of day; from there
   they went different ways. The speeds are much steadier, as they come from hundreds of answers.
 
 ### qwen4_fast, which can't be compared directly
@@ -139,7 +139,7 @@ This is how it runs on our computer, not how fast it can be:
 - **The n-gram table came from the disk**, which its author keeps in memory.
 - **The computer was in use** by its owner during the run.
 
-It reads long texts faster than any other engine here, and in short tests it writes faster than ours.
+It reads long texts faster than any other engine here.
 
 ### Why a long coding task and not a short benchmark?
 
@@ -150,14 +150,14 @@ likeliest word. Daily work with a coding agent is different: long thinking, tool
 the work goes on from that. For the engine that means a very long text to read, a long answer, and then a conversation with a new beginning. For the model it means finishing the work with only the summary of
 what came before. Every run at this limit had one or two of them, so the speeds and the hidden tests include what they cost. A short test never gets there.
 
-| | qwen4_fast | qwen4-marrow `83a5dd2` |
+| | qwen4_fast `d0e0fcf`, 2026-12-28 | qwen4-marrow 0.4.0, 2026-12-31 |
 |---|---|---|
-| 41 problems of HumanEval | 210 | 195 |
-| Four prompts of qwen4_fast's author, model just loaded | 93 | 87 |
-| The coding task above | 47 | 109 |
+| 41 problems of HumanEval | 210 | 251 |
+| Four prompts of qwen4_fast's author, model just loaded | 93 | 104 |
+| The coding task above | 47 | 138 |
 
-All in tokens a second on our RTX 3060, with the model files and settings above; for HumanEval, qwen4_fast had 8,192 tokens of context, as its author measures it, and ours 196,608. So it is ahead in the short tests. None of these
-numbers is wrong; they answer different questions. We build for the last one.
+All in tokens a second on our RTX 3060, with the model files and settings above; for HumanEval, qwen4_fast had 8,192 tokens of context, as its author measures it, and ours up to 409,600. One run each, and the answers were not checked, only the speed.
+The short tests show the two much closer together than the long task does. None of these numbers is wrong; they answer different questions. We build for the last one.
 
 ### Edits that quoted the file wrongly
 
@@ -167,24 +167,25 @@ To change a file, the model has to quote the old text exactly, or the edit is re
 |---|---|---|---|---|
 | qwen4-marrow `83a5dd2` and `fd6bf09`, two runs | 8 bits | 151 | 2 and 9 | 7% |
 | qwen4-marrow `c98e2be` | 16 bits | 57 | 2 | 4% |
+| qwen4-marrow `2e799a9` | 8 bits | 54 | 4 | 7% |
 | NInfer-all | 4 bits | 57 | 7 | 12% |
 | PolyStrata | its default | 47 | 3 | 6% |
 | qwen4_fast | 4 bits | 80 | 6 | 8% |
 
-These are few cases, and our two runs show how far chance goes: both versions calculate the same to the last digit. Ours also keeps the presence penalty that Pi asks for inside tool calls, which NInfer
+These are few cases, and the two runs in the first row show how far chance goes: both versions calculate the same to the last digit. Ours also keeps the presence penalty that Pi asks for inside tool calls, which NInfer
 leaves out there.
 
 ### Very long conversations
 
-The coding task above stayed below 200,000 tokens. These are from another test: markdown texts with three hidden facts, one run each, 8 bits.
+The coding task above stayed below 200,000 tokens. These are from another test with version 0.4.0, 2026-12-31: markdown texts with three hidden facts, one run each, 8 bits.
 
 | | 311,011 tokens | 404,624 tokens |
 |---|---|---|
-| Reading all of it, nothing known | 3 min 56 s | 5 min 4 s |
-| Writing answers of 500 to 850 words | 89 | 75 |
+| Reading all of it, nothing known | 1,356 | 1,329 |
+| Writing, three answers of 460 to 900 tokens | 87 | 79 |
 | Hidden facts found | 3 of 3 | 3 of 3 |
 
-Writing is in tokens a second. It gets slower because the conversation takes the room of experts. Three facts are a small test of how well the model remembers at that length, and 16 bits have not been tried beyond 200,000 tokens.
+Reading and writing are in tokens a second, so reading all of it took 3 min 49 s and 5 min 4 s. Writing gets slower because the conversation takes the room of experts. Three facts are a small test of how well the model remembers at that length, and 16 bits have not been tried beyond 200,000 tokens.
 
 ### Why 8 bits
 
@@ -332,10 +333,10 @@ The first request after the model was loaded waits mostly for the disk: even a s
 
 The engine then reads two fifths of the file from the copy and the rest from the original, both at once. It is off unless you set it. On our computer, with two SATA SSDs:
 
-| first request, 872 tokens | one SSD | two SSDs |
+| Reading the first request, 872 tokens | one SSD | two SSDs |
 |---|---|---|
-| Reading, right after a cold start | 14.9 s | 9.9 s |
-| Reading, with a part of the model still in memory | 11.0 s | 6.6 s |
+| Right after a cold start | 59 tokens/s | 88 tokens/s (+51%) |
+| With a part of the model still in memory | 79 tokens/s | 132 tokens/s (+67%) |
 
 It is mainly for that first request. Later ones find most experts on the card or in memory, so expect little from it there. Both have to be on different disks, and the second one should not be much slower than the first, as the engine doesn't check that:
 measure it before, as some older SSDs read files slowly that were written long ago. If the copy is missing, the engine says so and goes on without it; a file that is not a copy of the model is refused.
