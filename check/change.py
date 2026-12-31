@@ -10,7 +10,7 @@ server  The unit tests, answers and errors of the server, and a conversation tha
 FOLDER has `long` and `short`, each with `ids` and `turns` as for --replay, `long/kinds.json` with what each measured word is, and `md` with long texts."""
 import collections, hashlib, json, math, os, pathlib, re, shutil, statistics as st, subprocess, sys, time, urllib.request
 
-from rounds import name, rounds as by_length
+from rounds import name as length, rounds as by_length
 
 args = sys.argv[1:]
 def option(name, other):
@@ -85,7 +85,7 @@ def words():
     print("     one run each: writing " + ", ".join(f"{'all' if k == 'all' else f'{k * 50}-{k * 50 + 50}K'} {wa[k]:.0f} -> {wb[k]:.0f}" for k in wa) + f"; reading {ra:.0f} -> {rb:.0f} tokens a second")
     # Whether a change in speed comes from better guesses or from cheaper rounds.
     x, y = by_length(ea), by_length(eb)
-    for k in x: print(f"     {name(k):9} words a round {x[k][0]:.2f} -> {y[k][0]:.2f}, a round {x[k][2]:.1f} -> {y[k][2]:.1f} ms, experts fetched a round {x[k][3]:.1f} -> {y[k][3]:.1f}")
+    for k in x: print(f"     {length(k):9} words a round {x[k][0]:.2f} -> {y[k][0]:.2f}, a round {x[k][2]:.1f} -> {y[k][2]:.1f} ms, experts fetched a round {x[k][3]:.1f} -> {y[k][3]:.1f}")
     return same
 
 def gains(a, b): return [100 * (y[0] / x[0] - 1) for x, y in zip(a, b)]
