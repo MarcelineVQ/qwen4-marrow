@@ -2,6 +2,18 @@
 
 The middle number goes up for something new, or something that you have to change on your side; the last one for fixes, speed and texts. Before 1.0.0 anything can still change.
 
+## 0.4.0, 2026-12-31
+
+- Writing is about 11% faster in a long coding conversation: up to 7 guesses at a time, before 3, as long as the model is sure of all of them together. The scores can differ in the last digits from 0.3.0.
+- Reading 65 to 2,048 tokens is about 27% faster, as the engine leaves out missing experts that hardly any word wants, up to 1% of a layer's weights. We measured no worse answers, but the same text can get a slightly
+  different one another time. `leave-out = 0` in `models.toml` turns it off: see [Leaving out experts](README.md#leaving-out-experts-for-faster-short-reads).
+- Reading up to 64 tokens is 16 to 46% faster.
+- `"save": false` keeps a conversation off the disk, `POST /v1/chat/forget` deletes one from there, and `"prompt_cache_key"` lets it find all files of a conversation.
+- Saving a conversation writes 43% less to the disk, so another one after a long one starts sooner.
+- An option for computers with a second SSD: with a copy of the model there (`copy = "..."`), the first request after loading is read about a third sooner.
+- Calls of tools are sent while they are written, and one that is broken can be sent back to the model.
+- `check/rounds.py` shows how many words a round of guessing brings and what it costs.
+
 ## 0.3.0, 2026-12-30
 
 - Conversations of up to 409,600 tokens, before 196,608. To use that in Pi, set `"contextWindow": 409600` in its `models.json`. Short conversations are as fast as before, with the same words.

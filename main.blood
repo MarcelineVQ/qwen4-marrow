@@ -2,7 +2,7 @@
 namespace qwen4
 
 /// Goes up when a version is published, with a part in CHANGELOG.md and a git tag such as v0.2.0.
-const VERSION: str = "0.3.0"
+const VERSION: str = "0.4.0"
 
 const USAGE: str = "usage: qwen4-marrow MODEL.gguf PROGRAMS.fatbin [--no-think] [--temperature T] [--top-k K] [--top-p P] [--presence-penalty X] [--seed N]\n       qwen4-marrow --serve MODELS.toml PROGRAMS.fatbin PORT IDLE_SECONDS [FOLDER_FOR_CONVERSATIONS]\n       qwen4-marrow --version\n       qwen4-marrow MODEL.gguf PROGRAMS.fatbin --replay FOLDER [words|speed [FIRST LAST]]\n       qwen4-marrow MODEL.gguf --tensors\n       qwen4-marrow MODEL.gguf --tokens < TEXT\n       qwen4-marrow MODEL.gguf PROGRAMS.fatbin TOKEN,TOKEN,... COUNT [TRACE [BLOCKS BATCH]]\n\nCOUNT with a + also prints the 5 best tokens and the logarithms of their chances, and with a - the model makes no guesses.\n--temperature 0 always takes the best token; K is 1 to 1000. Without them, the model's own settings count."
 

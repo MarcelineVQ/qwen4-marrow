@@ -249,7 +249,8 @@ extra layer, and copying repeated text as a guess are all in NInfer too. These a
 - **The conversation takes half the room.** What full attention remembers of each word is kept as 8-bit numbers with a scale for each vector, 48 instead of 95 MB for 4,096 tokens, so more experts stay
   on the card. That makes writing faster and costs no accuracy that we could measure: see [Why 8 bits](#why-8-bits).
 - **The same text gives the same answer.** With temperature 0, a long text gave the same words in every one of our runs, however much of it was still in memory. We took out a shortcut that broke this. The scores behind them can differ in the last digits when words
-  are guessed in rounds of different lengths ([Guessing](#guessing)).
+  are guessed in rounds of different lengths ([Guessing](#guessing)). The exception is a text of 65 to 2,048 tokens, which can get a slightly different answer unless `leave-out = 0` is set
+  ([Leaving out experts](#leaving-out-experts-for-faster-short-reads)).
 - **Any card could be behind it.** The model only talks to a small service, `Gpu`, with 15 calls. CUDA is one layer of it, and the only one so far.
 - **Saving is tested like a database.** The code that keeps conversations is run against a pretend disk that loses power at every single write.
 
