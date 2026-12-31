@@ -1079,10 +1079,19 @@ fn Model.experts(mut m: Model, file: [u8], l: u64, n: u64) needs { Gpu, Maps } f
         let end = std.num.min(done + BATCH * USED, sorted.len())
         let (experts, starts, from): (Vec<u64>, Vec<u32>, Vec<u32>) = ([], [], [])
         let (listed, rows): (Vec<u32>, Vec<u32>) = ([], [])
-        for i in done..end {
-            let (job, row) = (sorted[i].to_u64(), i - done)
+        // First the jobs of experts that the card has, so that it works while the others are brought. A long text has had them brought before.
+        let line: Vec<u32> = Vec.with_capacity(end - done)
+        let (here, ahead): (u64, u64) = (0, 0)
+        if n <= BATCH * GATHER {
+            for i in done..end { if m.cache.where[l * EXPERTS + chosen[sorted[i].to_u64()].to_u64()] != NOWHERE { line.push(sorted[i]) } }
+            here = line.len()
+            for i in done..end { if m.cache.where[l * EXPERTS + chosen[sorted[i].to_u64()].to_u64()] == NOWHERE { line.push(sorted[i]) } }
+        } else { for i in done..end { line.push(sorted[i]) } }
+        for row in 0..line.len() {
+            let job = line[row].to_u64()
             let e = chosen[job].to_u64()
             if experts.len() == 0 || experts[experts.len() - 1] != e || row - starts[starts.len() - 1].to_u64() == 128 {
+                if row < here { ahead += 1 }
                 experts.push(e)
                 starts.push(row.to_u32())
             }
@@ -1096,7 +1105,7 @@ fn Model.experts(mut m: Model, file: [u8], l: u64, n: u64) needs { Gpu, Maps } f
             rows[(place[t].to_u64() - 1) * USED + job % USED] = (row + 1).to_u32()
         }
         for t in listed { place[t.to_u64()] = 0 }
-        m.some_experts(file, d, l, x, experts, move starts, from, listed, rows)?
+        m.some_experts(file, d, l, x, experts, ahead, move starts, from, listed, rows)?
         done = end
     }
 }
@@ -1187,19 +1196,10 @@ fn Model.few_experts(mut m: Model, file: [u8], d: Desk, l: u64, n: u64) needs { 
 /// In how many parts `each_*` does a group of jobs. As in `each` of `kernels.cu`: IQ2_XS and IQ2_S.
 fn halves(kind: u32) -> u64 { if kind == 17 || kind == 22 { 2 } else { 1 } }
 
-/// Runs groups of jobs. `starts` has the first job of each, `from` the token of each job, `rows` where the result of each choice will be, from 1 on.
-fn Model.some_experts(mut m: Model, file: [u8], d: Desk, l: u64, x: u64, experts: [u64], move starts: Vec<u32>, from: [u32], listed: [u32], rows: [u32]) needs { Gpu } fails { GpuError } {
+/// Runs groups of jobs, the first `ahead` of them before the experts of the others are brought. `starts` has the first job of each, `from` the token of each job, `rows` where the result of each choice will be, from 1 on.
+fn Model.some_experts(mut m: Model, file: [u8], d: Desk, l: u64, x: u64, experts: [u64], ahead: u64, move starts: Vec<u32>, from: [u32], listed: [u32], rows: [u32]) needs { Gpu } fails { GpuError } {
     let shelves = m.layers[l].shelves
     let (groups, jobs) = (experts.len(), from.len())
-    // The addresses of all gate matrices, then of the up matrices, then of the down matrices.
-    let matrices: Vec<u64> = Vec.filled(3 * groups, 0u64)
-    for g in 0..groups {
-        let at = m.cache.fetch(file, shelves, l, experts[g])?
-        matrices[g] = at
-        matrices[groups + g] = at + shelves[0].room()
-        matrices[2 * groups + g] = at + shelves[0].room() + shelves[1].room()
-    }
-    Gpu.write_u64(d.matrices, matrices)?
     // All lists in one copy.
     starts.push(jobs.to_u32())
     for t in from { starts.push(t) }
@@ -1207,12 +1207,30 @@ fn Model.some_experts(mut m: Model, file: [u8], d: Desk, l: u64, x: u64, experts
     for r in rows { starts.push(r) }
     Gpu.write_u32(d.jobs, starts)?
     let (tokens, list) = (d.jobs + (groups + 1) * 4, d.jobs + (groups + 1 + jobs) * 4)
-    let w = d.matrices
-    Gpu.run("each_${shelves[0].kind}", (HIDDEN / 128, groups * halves(shelves[0].kind)), 256, [d.gate, w, x, HIDDEN, DIM, tokens, d.jobs])?
-    Gpu.run("each_${shelves[1].kind}", (HIDDEN / 128, groups * halves(shelves[1].kind)), 256, [d.up, w + groups * 8, x, HIDDEN, DIM, tokens, d.jobs])?
-    Gpu.run("gated", (jobs * 2, 1), 256, [d.gate, d.gate, d.up, jobs * HIDDEN])?
-    let between = digits(d.digits, shelves[2].kind, d.gate, HIDDEN, jobs)?
-    Gpu.run("each_${shelves[2].kind}", (DIM / 128, groups * halves(shelves[2].kind)), 256, [d.made, w + groups * 16, between, DIM, HIDDEN, 0, d.jobs])?
+    let between = if is_whole(shelves[2].kind) { d.digits } else { d.gate }
+    let first: u64 = 0
+    for end in [ahead, groups] {
+        if end == first { continue }
+        let some = end - first
+        // The addresses of all gate matrices, then of the up matrices, then of the down matrices.
+        let matrices: Vec<u64> = Vec.filled(3 * some, 0u64)
+        for g in 0..some {
+            let at = m.cache.fetch(file, shelves, l, experts[first + g])?
+            matrices[g] = at
+            matrices[some + g] = at + shelves[0].room()
+            matrices[2 * some + g] = at + shelves[0].room() + shelves[1].room()
+        }
+        let (w, begins) = (d.matrices + 3 * first * 8, d.jobs + first * 4)
+        Gpu.write_u64(w, matrices)?
+        let row = starts[first].to_u64()
+        let (count, gate) = (starts[end].to_u64() - row, d.gate + row * HIDDEN * 4)
+        Gpu.run("each_${shelves[0].kind}", (HIDDEN / 128, some * halves(shelves[0].kind)), 256, [d.gate, w, x, HIDDEN, DIM, tokens, begins])?
+        Gpu.run("each_${shelves[1].kind}", (HIDDEN / 128, some * halves(shelves[1].kind)), 256, [d.up, w + some * 8, x, HIDDEN, DIM, tokens, begins])?
+        Gpu.run("gated", (count * 2, 1), 256, [gate, gate, d.up + row * HIDDEN * 4, count * HIDDEN])?
+        let _ = digits(d.digits + row * HIDDEN / 32 * DIGITS, shelves[2].kind, gate, HIDDEN, count)?
+        Gpu.run("each_${shelves[2].kind}", (DIM / 128, some * halves(shelves[2].kind)), 256, [d.made, w + some * 16, between, DIM, HIDDEN, 0, begins])?
+        first = end
+    }
     Gpu.run("join", (listed.len() * 8, 1), 256, [d.sums, d.made, d.weights, list, list + listed.len() * 4])?
 }
 
