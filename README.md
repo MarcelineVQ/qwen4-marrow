@@ -311,7 +311,10 @@ has everything read again.
 `"save": false` in a request keeps its conversation off the disk: no file, no beginning for others, nothing of its pictures. It stays on the card, so it goes on as quickly as others until another conversation
 comes, and is then read again. What is on disk already may still be loaded. Send it with every request of that conversation: one without it saves all of it.
 To delete what an earlier part of a conversation left there, send the last request, with the answer if you like, to `POST /v1/chat/forget`. It writes no answer, but `{"success": true, "conversations": 1, "pictures": 0}`, the numbers of deleted files, or
-an error if one can't be deleted, and what is on the card is not saved either. Tools and reasoning effort must be the same, as they are part of the text. It only finds files of the model that it names. A version of the conversation from before an earlier message was changed stays, and so does a beginning that conversations share.
+an error if one can't be deleted, and what is on the card is not saved either. Tools and reasoning effort must be the same, as they are part of the text. It finds them by their text, only of the model that it names, and not a version from before an earlier message was changed or the conversation was made shorter. A beginning that conversations share stays.
+
+With `"prompt_cache_key": "..."`, any text that is the same in all requests of a conversation, such as the ID of a session, its files have a number made from it in their name. Then `forget` with the key deletes all of them, of any model and with any text, and by their text only files without a key. The key never decides what is loaded.
+A conversation that goes on from one with another key gets a file of its own.
 
 The folder also saves work when a conversation is new, but not all of it. That is so in each new session of a coding agent, whose instructions stay the same, and after it has shortened a conversation:
 

@@ -420,3 +420,40 @@ test "which files are of a conversation" {
     assert !is_of(own, [9u32, 1u32, 1u32, 9u32, 6u32, 2u32, 9u32, 5u32], 8) && !is_of(own, [9u32, 1u32, 1u32, 9u32, 2u32, 6u32], 8)
     assert !is_of(own, [], 8) && !is_of(own, [7u32], 8)
 }
+
+test "files have the ID of their conversation, and only its own" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, NoPages, PretendCard } {
+        std.sys.Clock.TestControl.set_step(std.time.millis(1))
+        let t = Talks.open("/talks", 7, TINY)?
+        let one = first_talk()
+        save_all(mut t, one)?
+        // From before there were IDs: the file goes on under the ID, with what it has.
+        t.id = "a-shared"
+        one.push(7)
+        save_all(mut t, one)?
+        assert t.files_of("a-shared")? == [t.now.path.clone()] && std.sys.Fs.list("/talks")?.len() == 1 && t.all.len() == 1
+        // Went back a lot: another file, the same ID.
+        save_all(mut t, [1u32, 2u32, 30u32, 31u32])?
+        assert t.files_of("a-shared")?.len() == 2
+        // A beginning for others has no ID.
+        let start = [1u32, 2u32, 3u32, 40u32]
+        show_card(start)?
+        t.share(start)?
+        assert std.sys.Fs.list("/talks")?.len() == 3 && t.files_of("a-shared")?.len() == 2
+        // A copy of the conversation goes on as another one. Then the first is deleted, and the copy is whole, also after a start.
+        let .Some((which, count)) = t.find([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32], 0) else { fail std.Malformed { at: 0 } }
+        assert count == 7 && t.load(which, count)?
+        t.id = "b"
+        one.push(8)
+        save_all(mut t, one)?
+        assert t.files_of("a-shared")?.len() == 2 && t.files_of("b")?.len() == 1 && t.files_of("")?.is_empty() && t.files_of("shared")?.is_empty()
+        assert t.drop_files(t.files_of("a-shared")?)? == 2
+        assert found_of(one)? == 8 && found_of(start)? == 4 && std.sys.Fs.list("/talks")?.len() == 2 && all_right()?
+    }
+}
+
+test "a key becomes a number that is safe in a file name" {
+    let id = id_from("../../a b.talk")
+    assert id_of("/a.b/12${ending_of(id)}") == id && !id.contains("/") && !id.contains(".") && id != id_from("../../a b.tal") && id_from("") == ""
+    assert id_of("/a.b/12.talk") == "" && id_of("/a.b/12-shared.talk") == "" && id_of("") == ""
+}

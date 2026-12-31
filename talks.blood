@@ -27,8 +27,8 @@ struct Talk { path: str, tokens: Vec<u32>, points: Vec<u64> }
 struct Stop { count: u64, sum: u64, state: Vec<u8> }
 
 /// `now` is the file for the conversation that the model has, if its path isn't empty. `stops` are not on disk yet. While `private`, nothing of what
-/// the model has is written.
-pub struct Talks { folder: str, model: u64, shape: Shape, all: Vec<Talk>, now: Talk, stops: Vec<Stop>, private: bool }
+/// the model has is written. `id` is that of the conversation that the model has, from `id_from`, or empty.
+pub struct Talks { folder: str, model: u64, shape: Shape, all: Vec<Talk>, now: Talk, stops: Vec<Stop>, private: bool, id: str }
 
 fn alike(a: [u32], b: [u32]) -> u64 {
     let n: u64 = 0
@@ -58,7 +58,7 @@ pub fn number_of(name: str, file: [u8]) -> u64 {
 
 /// The conversations with this model in `folder`. Files without a point are left out; they go when room is needed.
 pub fn Talks.open(folder: str, model: u64, shape: Shape) -> Talks needs { std.sys.Fs } fails { std.sys.IoError } {
-    let t = Talks { folder: folder.clone(), model, shape, all: [], now: no_talk(), stops: [], private: false }
+    let t = Talks { folder: folder.clone(), model, shape, all: [], now: no_talk(), stops: [], private: false, id: "" }
     if folder.is_empty() { return t }
     if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
     for e in std.sys.Fs.list(folder)? {
@@ -117,6 +117,17 @@ pub fn Talks.stop(mut t: Talks, tokens: [u32]) needs { Gpu } fails { GpuError } 
 
 /// The end of the name of a file that has only a beginning which several conversations share. No conversation goes on in it.
 const SHARED: str = "-shared.talk"
+/// The name of a file ends with the ID of its conversation, if it has one: `TIME.ID.id.talk`.
+fn ending_of(id: str) -> str { if id.is_empty() { ".talk" } else { ".$id.id.talk" } }
+fn id_of(path: str) -> str {
+    let parts = path.split(".")
+    let n = parts.len()
+    if n >= 4 && path.ends_with(".id.talk") { parts[n - 3].clone() } else { "" }
+}
+
+/// What a program calls a conversation can be any text, so files have a number made from it.
+fn id_from(key: str) -> str { if key.is_empty() { "" } else { "${std.hash.fnv1a(std.bytes.of_str(key))}" } }
+
 fn no_talk() -> Talk { Talk { path: "", tokens: [], points: [] } }
 
 /// Where `prompt` should get a file for its beginning, or 0: at the start of the message in which it stops being like another conversation, of
@@ -147,11 +158,23 @@ pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pag
     if t.folder.is_empty() || kept.len() < s.worth { return false }
     let same = alike(kept, t.now.tokens)
     let other = same < kept.len() && same < t.now.tokens.len()
-    // If the conversation only went back a little, its file goes with it. Otherwise that stays, and this becomes a new one.
-    if t.now.path.is_empty() || (other && same * 4 < t.now.tokens.len() * 3) {
-        t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}.talk", tokens: [], points: Vec.filled(POINTS, 0u64) }
+    // If the conversation only went back a little, its file goes with it. Otherwise that stays, and this becomes a new one. The file of a conversation
+    // with another ID stays as well, so that each can be deleted without the other.
+    let (named, shared) = (id_of(t.now.path), t.now.path.ends_with(SHARED))
+    if t.now.path.is_empty() || (other && same * 4 < t.now.tokens.len() * 3) || (!shared && !named.is_empty() && named != t.id) {
+        t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}${ending_of(t.id)}", tokens: [], points: Vec.filled(POINTS, 0u64) }
         same = 0
         other = false
+    } else if !shared && named != t.id {
+        // From before it had an ID.
+        let (old, new) = (t.now.path.clone(), "${t.now.path[..t.now.path.len() - 5]}${ending_of(t.id)}")
+        if std.sys.Fs.exists(old)? {
+            std.sys.Fs.rename(old, new)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(t.folder))?
+        }
+        t.all.retain { a => a.path != old }
+        t.now.path = new
+        if (t.now.points.any { p => p > 0 }) { t.all.push(t.now.clone()) }
     }
     if same == kept.len() && t.now.points.contains(kept.len()) && t.stops.is_empty() { return false }
     let last: u64 = 0
@@ -297,6 +320,14 @@ fn is_of(own: [u32], past: [u32], think: u32) -> bool {
         if past[at] == past[0] { return false }
     }
     true
+}
+
+/// The files that a conversation with this ID left, of any model.
+fn Talks.files_of(t: Talks, id: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    if t.folder.is_empty() || id.is_empty() { return paths }
+    for e in std.sys.Fs.list(t.folder)? { if e.name.ends_with(ending_of(id)) { paths.push("${t.folder}/${e.name}") } }
+    paths
 }
 
 /// Deletes these files, and returns how many there were.

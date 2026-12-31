@@ -350,9 +350,11 @@ fn save(mut talks: Talks, m: Model, now: bool) -> bool needs { Gpu, Maps, Pages,
 }
 
 /// Deletes what is on disk of the conversation `prompt`, and keeps what the model has of it from being saved. Returns the numbers of files of
-/// conversations and of pictures. Beginnings that conversations share stay.
-fn forget(m: Model, mut talks: Talks, t: Tokenizer, marks: Marks, file: [u8], part: [u8], body: std.json.Cursor, prompt: [u32], shown: [Shown]) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if is_of(in_own_words(t, marks, file, body, prompt, m.past), m.past, marks.think) {
+/// conversations and of pictures. Beginnings that conversations share stay. With an `id`, all files with it go, and by their text only those that
+/// have none.
+fn forget(m: Model, mut talks: Talks, t: Tokenizer, marks: Marks, file: [u8], part: [u8], body: std.json.Cursor, prompt: [u32], shown: [Shown], id: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (by_text, by_id) = (id.is_empty() || talks.id.is_empty(), !id.is_empty() && talks.id == id)
+    if by_id || (by_text && is_of(in_own_words(t, marks, file, body, prompt, m.past), m.past, marks.think)) {
         talks.private = true
         talks.stops.clear()
     }
@@ -360,8 +362,9 @@ fn forget(m: Model, mut talks: Talks, t: Tokenizer, marks: Marks, file: [u8], pa
     let files = talks.all.clone()
     let now = talks.now.path.clone()
     if !now.is_empty() && !(files.any { a => a.path == now }) { files.push(talks.now.clone()) }
-    let paths: Vec<str> = []
+    let paths = talks.files_of(id)?
     for a in files {
+        if !id.is_empty() && !id_of(a.path).is_empty() { continue }
         if !a.path.ends_with(SHARED) && is_of(in_own_words(t, marks, file, body, prompt, a.tokens), a.tokens, marks.think) { paths.push(a.path.clone()) }
     }
     let gone = talks.drop_files(paths)?
@@ -378,8 +381,9 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     let asked = try {
         let (prompt, thinks, shown) = write_prompt(t, marks, body, !part.is_empty())?
         let (taste, most) = settings(file, p, body, start)?
+        let id = id_from(body.opt_str("prompt_cache_key")? ?? "")
         let usage = if body.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-        (prompt, thinks, shown, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?, body.bool_or("save", true)?)
+        (prompt, thinks, shown, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?, body.bool_or("save", true)?, id)
     } catch {
         BadRequest { why } => {
             reply(fd, 400, error_json(400, why))
@@ -394,7 +398,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
             return
         }
     }
-    let (prompt, thinks, shown, taste, most, stream, usage, remembers, saves) = asked
+    let (prompt, thinks, shown, taste, most, stream, usage, remembers, saves, id) = asked
     if job.wish is .Prompt {
         let (text, ids) = (std.bytes.Bytes.new(), "")
         for i in prompt {
@@ -406,7 +410,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     }
     if job.wish is .Forget {
         try {
-            let (gone, pictures) = forget(m, mut talks, t, marks, file, part, body, prompt, shown)?
+            let (gone, pictures) = forget(m, mut talks, t, marks, file, part, body, prompt, shown, id)?
             reply(fd, 200, "{\"success\":true,\"conversations\":$gone,\"pictures\":$pictures}")
         } catch { std.sys.IoError { path, .. } => reply(fd, 500, error_json(500, "could not delete $path")) }
         return
@@ -454,6 +458,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
     }
     // Only now, as the conversation from before has its own wish.
     talks.private = !saves
+    talks.id = id
     if !saves { talks.stops.clear() }
     if !remembers { m.forget()? }
     let pictures = shown.len()
