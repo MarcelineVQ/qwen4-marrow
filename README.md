@@ -108,7 +108,7 @@ bigger ones are made smaller. The first look at one takes 1.4 seconds for full H
 ## Speed
 
 Every engine did the same long coding task on [our machine](#the-machine): writing a small database in Python with the coding agent [Pi](https://github.com/earendil-works/pi), in five stages, with thinking, tools, and
-one conversation that grows until Pi has to shorten it. One run each.
+one conversation that grows until Pi has to shorten it (compaction). That is part of the test on purpose: [why](#why-a-long-coding-task-and-not-a-short-benchmark). One run each.
 
 | Engine | Writing | at 0 to 50K | 50 to 100K | 100 to 150K | 150 to 200K | Reading, long | Reading, 2 to 30K | Usual wait | Busy, tokens written | Hidden tests | Measured |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -149,6 +149,10 @@ It reads long texts faster than any other engine here, and in short tests it wri
 
 Short tests such as HumanEval are useful for checking an engine and for comparing versions of it, but they show its best case: a nearly empty conversation, short answers, no thinking, and always the
 likeliest word. Daily work with a coding agent is different: long thinking, tools, some randomness, and a conversation that grows to well over 100,000 tokens. The same engine can be several times slower there.
+
+**The task is also long enough for a compaction**, as happens in any longer coding session: when the conversation is nearly full, at about 180,000 of the 196,608 tokens, Pi has the model write a summary, and
+the work goes on from that. For the engine that means a very long text to read, a long answer, and then a conversation with a new beginning. For the model it means finishing the work with only the summary of
+what came before. Every run at this limit had one or two of them, so the speeds and the hidden tests include what they cost. A short test never gets there.
 
 | | qwen4_fast | qwen4-marrow `83a5dd2` |
 |---|---|---|
