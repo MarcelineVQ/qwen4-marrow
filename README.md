@@ -6,7 +6,7 @@ Marrow is where blood is made.
 The model files are 23 GB, about twice what the card holds. The experts that are needed most stay on the card, the others come from the file when a word
 needs them. It has a chat, a server that works like OpenAI's, and conversations of up to 409,600 tokens, which it also keeps on disk.
 
-On an RTX 3060 it writes 133 tokens a second in a long coding session, with thinking and tools.
+On an RTX 3060 it writes 138 tokens a second in a long coding session, with thinking and tools.
 
 It is early, and made for one machine: Linux, one card, one conversation at a time. It reads text and pictures, and writes text.
 
@@ -112,6 +112,7 @@ one conversation that grows until Pi has to shorten it (compaction). That is par
 
 | Engine | Writing | at 0 to 50K | 50 to 100K | 100 to 150K | 150 to 200K | Reading, long | Reading, 2 to 30K | Usual wait | Busy, tokens written | Hidden tests | Measured |
 |---|---|---|---|---|---|---|---|---|---|---|---|
+| **qwen4-marrow**, 8 bits `2e799a9`, [1% left out](#leaving-out-experts-for-faster-short-reads) | **138** | 139 | 141 | 140 | 129 | 1,004 | 945 | 0.39 s | 29 min for 216,484 | 60 of 72 | 2026-12-31 |
 | **qwen4-marrow**, 8 bits, 0.3.0 `c8149c9`, limit 409,600 | **132** | 135 | 131 | 138 | 121 | - | 1,199 (one read) | 0.46 s | 20 min for 152,490 | 58 of 72 | 2026-12-30 |
 | **qwen4-marrow**, 8 bits `fd6bf09` | **133** | 132 | 141 | 130 | 125 | 1,285 | 973 | 0.38 s | 32 min for 229,335 | 55 of 72 | 2026-12-29 |
 | **qwen4-marrow**, 16 bits `c98e2be` (older) | 97 | 101 | 104 | 88 | 85 | 1,086 | 883 | 0.66 s | 37 min for 187,280 | 58 of 72 | 2026-12-28 |
@@ -122,7 +123,7 @@ one conversation that grows until Pi has to shorten it (compaction). That is par
 The numbers of our own versions, such as `fd6bf09`, are from the time before the first release and only tell them apart. Writing and reading are in tokens a second; 0 to 50K and so on is how long the conversation was. "Usual wait" is the middle wait for the first word after a short message. "Hidden tests" are 72 tests of the
 finished program that the model never saw.
 
-- **The limit of the conversation** was 409,600 tokens in the first row, as we use it every day, and 196,608 in all others. So the second row is the one to compare with the other engines. The conversation of the first row grew to
+- **The limit of the conversation** was 409,600 tokens in the second row, as we use it every day, and 196,608 in all others. So the first row is the one to compare with the other engines. The conversation of the second row grew to
   184,756 tokens and never had to be shortened, so it has no long reading, and it says nothing about the speed near 409,600; that is [further down](#very-long-conversations).
 - **8 bits is the default.** The row with 16 bits is from an older version of this engine, before many of the changes for speed, so the gap between the two rows is not only that of 8 and 16 bits.
   With the same version it is about 25%.
