@@ -68,6 +68,9 @@ const PAUSE: u64 = 8
 const HIDDEN: u64 = 512
 /// Up to so many tokens at once have programs that work like the one for a single token. `kernels.cu` has the same number.
 const FEW: u64 = 8
+/// Up to so many tokens are read in rounds of `FEW`, as when writing: 16 to 46% faster, but slower from about 100 on. The programs for long texts
+/// need room, which experts have to leave.
+const SHORT: u64 = 64
 /// Memory of the card that is left for others.
 const SPARE: u64 = 500000000
 /// The layer that reads the n-gram table.
@@ -1344,9 +1347,9 @@ pub fn Model.read(mut m: Model, file: [u8], tokens: [u32]) -> Vec<f32> needs { G
     let scores: Vec<f32> = []
     let at: u64 = 0
     while at < tokens.len() {
-        let (past, most) = (m.past.len(), m.batch * SWEEP * LONG)
+        let (past, most) = (m.past.len(), if tokens.len() <= SHORT { FEW } else { m.batch * SWEEP * LONG })
         let end = std.num.min(at + std.num.min(most, stride(past)), tokens.len())
-        if end < tokens.len() { m.coming = tokens[end..std.num.min(end + std.num.min(most, stride(past + end - at)), tokens.len())].to_vec() }
+        if end < tokens.len() && most > FEW { m.coming = tokens[end..std.num.min(end + std.num.min(most, stride(past + end - at)), tokens.len())].to_vec() }
         scores = m.step(file, tokens[at..end])?
         m.tracing = false
         at = end
