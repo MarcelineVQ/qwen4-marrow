@@ -379,3 +379,44 @@ test "what was seen in a picture comes back, but not from a file that was cut of
 }
 
 fn picture_of(number: u64, seen: [u8]) -> Shown { Shown { from: 0, wide: 2, high: 1, number, file: [], picture: .None, seen: seen.to_vec() } }
+
+test "a private conversation leaves nothing, and what others have on disk stays" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, NoPages, PretendCard } {
+        std.sys.Clock.TestControl.set_step(std.time.millis(1))
+        let t = Talks.open("/talks", 7, TINY)?
+        let one = first_talk()
+        save_all(mut t, one)?
+        let before = std.sys.Fs.read(t.now.path)?
+        // It goes on in private, stops on the way, and has a picture and a beginning for others.
+        t.private = true
+        let more = one.clone()
+        for k: u32 in 10..30 {
+            more.push(k)
+            show_card(more)?
+            t.stop(more)?
+            t.share(more)?
+            assert !t.step(more, true)?
+        }
+        t.remember(1, picture_of(5, [1u8]))?
+        assert std.sys.Fs.list("/talks")?.len() == 1 && std.sys.Fs.read(t.now.path)? == before && t.stops.is_empty()
+        t.private = false
+        save_all(mut t, [50u32, 51u32, 52u32, 53u32])?
+        assert found_of(one)? == 6 && std.sys.Fs.list("/talks")?.len() == 2
+        // Only the file that is named goes, and a file that isn't there is no mistake.
+        let path = t.now.path.clone()
+        assert t.drop_files([path.clone(), "/talks/none"])? == 1 && t.now.path.is_empty() && t.all.len() == 1
+        assert found_of(one)? == 6 && !std.sys.Fs.exists(path)? && all_right()?
+    }
+}
+
+test "which files are of a conversation" {
+    // 9 starts a message, 8 the thoughts. Instructions, a question, an answer, a question.
+    let own = [9u32, 1u32, 1u32, 9u32, 2u32, 2u32, 9u32, 5u32, 8u32, 3u32, 3u32, 9u32, 4u32]
+    assert is_of(own, own, 8) && is_of(own, own[..8], 8) && is_of(own, own[..10], 8)
+    // The last answer was another one.
+    assert is_of(own, [9u32, 1u32, 1u32, 9u32, 2u32, 2u32, 9u32, 5u32, 8u32, 7u32, 7u32], 8)
+    // Another conversation went on after it, has only the instructions, or was read only up to a part of its first question.
+    assert !is_of(own, [9u32, 1u32, 1u32, 9u32, 2u32, 2u32, 9u32, 5u32, 8u32, 7u32, 9u32, 4u32], 8)
+    assert !is_of(own, [9u32, 1u32, 1u32, 9u32, 6u32, 2u32, 9u32, 5u32], 8) && !is_of(own, [9u32, 1u32, 1u32, 9u32, 2u32, 6u32], 8)
+    assert !is_of(own, [], 8) && !is_of(own, [7u32], 8)
+}

@@ -26,8 +26,9 @@ struct Talk { path: str, tokens: Vec<u32>, points: Vec<u64> }
 /// What the model remembered after the first `count` tokens of a conversation, whose sum is `sum`. It becomes a point when those are on disk.
 struct Stop { count: u64, sum: u64, state: Vec<u8> }
 
-/// `now` is the file for the conversation that the model has, if its path isn't empty. `stops` are not on disk yet.
-pub struct Talks { folder: str, model: u64, shape: Shape, all: Vec<Talk>, now: Talk, stops: Vec<Stop> }
+/// `now` is the file for the conversation that the model has, if its path isn't empty. `stops` are not on disk yet. While `private`, nothing of what
+/// the model has is written.
+pub struct Talks { folder: str, model: u64, shape: Shape, all: Vec<Talk>, now: Talk, stops: Vec<Stop>, private: bool }
 
 fn alike(a: [u32], b: [u32]) -> u64 {
     let n: u64 = 0
@@ -57,7 +58,7 @@ pub fn number_of(name: str, file: [u8]) -> u64 {
 
 /// The conversations with this model in `folder`. Files without a point are left out; they go when room is needed.
 pub fn Talks.open(folder: str, model: u64, shape: Shape) -> Talks needs { std.sys.Fs } fails { std.sys.IoError } {
-    let t = Talks { folder: folder.clone(), model, shape, all: [], now: no_talk(), stops: [] }
+    let t = Talks { folder: folder.clone(), model, shape, all: [], now: no_talk(), stops: [], private: false }
     if folder.is_empty() { return t }
     if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 448)? }
     for e in std.sys.Fs.list(folder)? {
@@ -106,7 +107,7 @@ fn Talks.point(mut t: Talks, fd: std.os.Fd, i: u64, count: u64) needs { std.sys.
 /// Remembers in memory that a long conversation can go back to the end of `tokens`, for which the card has the copy of the state. `step` saves it later.
 /// ponytail: 66 MB each, until the conversation is saved; to the disk at once if that memory is missed
 pub fn Talks.stop(mut t: Talks, tokens: [u32]) needs { Gpu } fails { GpuError } {
-    if t.folder.is_empty() || tokens.len() < t.shape.worth { return }
+    if t.private || t.folder.is_empty() || tokens.len() < t.shape.worth { return }
     // The end of the conversation needs a point too.
     if t.stops.len() == POINTS - 1 { let _ = t.stops.remove(0) catch { std.NotFound { .. } => return } }
     let state: Vec<u8> = Vec.filled(t.shape.state_bytes, 0u8)
@@ -129,7 +130,7 @@ fn shared_end(prompt: [u32], same: u64, known: u64, worth: u64) -> u64 {
 /// Saves `kept`, for which the card has the pieces and the copy of the state, as a beginning for other conversations.
 /// ponytail: loading doesn't make the file newer, so it goes with the oldest and is made again, a second for each time
 pub fn Talks.share(mut t: Talks, kept: [u32]) needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
-    if t.folder.is_empty() { return }
+    if t.private || t.folder.is_empty() { return }
     t.now = Talk { path: "${t.folder}/${std.sys.Clock.wall().ns}$SHARED", tokens: [], points: Vec.filled(POINTS, 0u64) }
     defer t.now = no_talk()
     while t.step(kept, true)? {}
@@ -139,6 +140,7 @@ pub fn Talks.share(mut t: Talks, kept: [u32]) needs { Gpu, Pages, std.sys.Fs, st
 /// `now`, a little more of a conversation waits until there is a piece of it.
 /// ponytail: the last piece and the state are written whole each time, ~115 MB; only the new rows of the piece if that wears the disk too much
 pub fn Talks.step(mut t: Talks, kept: [u32], now: bool) -> bool needs { Gpu, Pages, std.sys.Fs, std.sys.Clock } fails { GpuError, std.sys.IoError } {
+    if t.private { return false }
     let s = t.shape
     // Those of another conversation, or of an end that was changed, are of no use.
     t.stops.retain { a => a.count < kept.len() && a.sum == sum_of(kept[..a.count]) }
@@ -284,6 +286,33 @@ pub fn Talks.bring(mut t: Talks, mut m: Model, prompt: [u32]) needs { Gpu, Pages
     if t.load(which, count)? { m.adopt(prompt[..count])? }
 }
 
+/// Whether `past` is this conversation, or an earlier part of it: `own` has all of it, but the last answer may differ from where its thoughts start,
+/// as a program may not send it back as it was. Not if only messages before that are the same, such as the instructions of an agent.
+fn is_of(own: [u32], past: [u32], think: u32) -> bool {
+    let same = alike(own, past)
+    if same == 0 || find_mark(past, same, past[0]) < past.len() { return false }
+    let at = same
+    while same < past.len() && at > 0 && past[at - 1] != think {
+        at -= 1
+        if past[at] == past[0] { return false }
+    }
+    true
+}
+
+/// Deletes these files, and returns how many there were.
+fn Talks.drop_files(mut t: Talks, paths: [str]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for path in paths {
+        if t.now.path == path { t.now = no_talk() }
+        t.all.retain { a => a.path != path }
+        if !std.sys.Fs.exists(path)? { continue }
+        std.sys.Fs.remove(path)?
+        n += 1
+    }
+    if n > 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(t.folder))? }
+    n
+}
+
 /// All vectors of pictures together get no bigger than this on disk: about 200 large pictures.
 const SEEN_MOST: u64 = 4000000000
 
@@ -304,7 +333,7 @@ pub fn Talks.recall(t: Talks, eyes: u64, mut shown: Vec<Shown>, known: u64) need
 
 /// Keeps what was seen in a picture.
 pub fn Talks.remember(mut t: Talks, eyes: u64, s: Shown) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if t.folder.is_empty() { return }
+    if t.private || t.folder.is_empty() { return }
     std.sys.Fs.write_atomic(t.seen_path(eyes, s), s.seen)?
     t.make_room(".seen", SEEN_MOST)?
 }

@@ -54,6 +54,9 @@ if calls:
     t += [{"role": "assistant", "content": "", "reasoning_content": thought, "tool_calls": calls}, {"role": "tool", "tool_call_id": calls[0]["id"], "content": "apple.txt\npear.txt"}]
     text, _, _, end, last = stream({"messages": t, "tools": tools, "temperature": 0, "presence_penalty": 0, "max_tokens": 600})
     check("uses what the tool said", "pear" in text and end == "stop", f"{text!r}, knew {last['usage']['prompt_tokens_details']['cached_tokens']} of {last['usage']['prompt_tokens']}")
+check("a conversation that must not be saved goes on, and can be forgotten", ask("/v1/chat/completions", {"messages": talk, "save": False} | quiet)[0] == 200
+    and ask("/v1/chat/completions", {"messages": talk, "save": False} | quiet)[1]["usage"]["prompt_tokens_details"]["cached_tokens"] == again["usage"]["prompt_tokens"] - 1
+    and ask("/v1/chat/forget", {"messages": talk} | quiet) == (200, {"success": True, "conversations": 0, "pictures": 0}) and ask("/v1/chat/completions", {"messages": talk, "save": 1})[0] == 400)
 check("stops at max_tokens", stream({"messages": say("Count to one hundred."), "max_tokens": 5})[3] == "length")
 body = json.dumps({"messages": say("Write a story of a thousand words."), "stream": True}).encode()
 s = socket.create_connection((url.split("/")[2].split(":")[0], int(url.rsplit(":", 1)[1])))

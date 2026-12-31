@@ -295,6 +295,7 @@ The settings are optional: `temperature`, `top-k`, `top-p`, `presence-penalty` a
 | `POST /models/load`, `POST /models/unload` | `{"model": NAME}` |
 | `GET /slots`, `GET /health` | whether it is answering; whether it runs |
 | `POST /apply-template` | the prompt that a request becomes, and its tokens |
+| `POST /v1/chat/forget` | deletes a conversation from the disk: see below |
 
 A conversation goes on where it was: only what is new is read. It has one conversation on the card, takes one request at a time,
 and can have 409,600 tokens, or fewer if the card has less free memory; a request that is too long gets an error that says how many fit. That is the most this version supports and the longest we have tested. The model itself allows 1,048,576, but on a 12 GB card a longer conversation leaves too little room for experts. The conversation takes the memory of experts as it grows, 48 MB for each 4,096 tokens, or 95 MB with `conversation-bits = 16`. `stop` and formats of the answer are refused.
@@ -306,6 +307,11 @@ that were not used for longest go. They are saved after 3 seconds of quiet, befo
 after every 32,768 tokens of a long text (16,384 in very long conversations). Only what is new is added, and the state (66 MB) and the last piece are written again. They can go on
 from any of their last 4 points, also after a restart. Stopping the process does not save: unload first. **The files hold what was said and what was in pictures**, so the folder is only for you. `"cache_prompt": false` in a request
 has everything read again.
+
+`"save": false` in a request keeps its conversation off the disk: no file, no beginning for others, nothing of its pictures. It stays on the card, so it goes on as quickly as others until another conversation
+comes, and is then read again. What is on disk already may still be loaded. Send it with every request of that conversation: one without it saves all of it.
+To delete what an earlier part of a conversation left there, send the last request, with the answer if you like, to `POST /v1/chat/forget`. It writes no answer, but `{"success": true, "conversations": 1, "pictures": 0}`, the numbers of deleted files, or
+an error if one can't be deleted, and what is on the card is not saved either. Tools and reasoning effort must be the same, as they are part of the text. It only finds files of the model that it names. A version of the conversation from before an earlier message was changed stays, and so does a beginning that conversations share.
 
 The folder also saves work when a conversation is new, but not all of it. That is so in each new session of a coding agent, whose instructions stay the same, and after it has shortened a conversation:
 

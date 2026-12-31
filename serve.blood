@@ -53,7 +53,7 @@ pub fn presets(text: str) -> Vec<Preset> fails { ModelError } {
 struct Status { model: u64, state: str, busy: bool }
 
 @derive(Copy)
-enum Wish { Answer, Prompt, Load, Unload }
+enum Wish { Answer, Prompt, Forget, Load, Unload }
 
 /// A request that needs the card. Whoever takes it closes `socket`.
 struct Job { socket: i32, wish: Wish, model: u64, body: Vec<u8> }
@@ -145,6 +145,7 @@ fn greet(fd: std.os.Fd, all: [Preset], status: std.sync.Mutex<Status>) -> Option
     let wish: Wish = match "${r.method} $path" {
         "POST /v1/chat/completions" | "POST /chat/completions" => .Answer
         "POST /apply-template" => .Prompt
+        "POST /v1/chat/forget" => .Forget
         "POST /models/load" => .Load
         "POST /models/unload" => .Unload
         _ => fail Refused { code: 404, why: "there is no ${r.method} $path" }
@@ -348,6 +349,28 @@ fn save(mut talks: Talks, m: Model, now: bool) -> bool needs { Gpu, Maps, Pages,
     }
 }
 
+/// Deletes what is on disk of the conversation `prompt`, and keeps what the model has of it from being saved. Returns the numbers of files of
+/// conversations and of pictures. Beginnings that conversations share stay.
+fn forget(m: Model, mut talks: Talks, t: Tokenizer, marks: Marks, file: [u8], part: [u8], body: std.json.Cursor, prompt: [u32], shown: [Shown]) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_of(in_own_words(t, marks, file, body, prompt, m.past), m.past, marks.think) {
+        talks.private = true
+        talks.stops.clear()
+    }
+    // A file that is new may not be in the list yet.
+    let files = talks.all.clone()
+    let now = talks.now.path.clone()
+    if !now.is_empty() && !(files.any { a => a.path == now }) { files.push(talks.now.clone()) }
+    let paths: Vec<str> = []
+    for a in files {
+        if !a.path.ends_with(SHARED) && is_of(in_own_words(t, marks, file, body, prompt, a.tokens), a.tokens, marks.think) { paths.push(a.path.clone()) }
+    }
+    let gone = talks.drop_files(paths)?
+    if talks.folder.is_empty() || shown.is_empty() { return (gone, 0) }
+    let (eyes, seen): (u64, Vec<str>) = (number_of("pictures", part), [])
+    for s in shown { seen.push(talks.seen_path(eyes, s)) }
+    (gone, talks.drop_files(seen)?)
+}
+
 /// Answers one request. Fails only if the model can't go on. `part` is the model's picture part, or empty.
 fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, marks: Marks, p: Preset, job: Job, fd: std.os.Fd) needs { Gpu, Maps, Pages, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ModelError, GpuError } {
     let body = std.json.Cursor.new(job.body)
@@ -356,7 +379,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
         let (prompt, thinks, shown) = write_prompt(t, marks, body, !part.is_empty())?
         let (taste, most) = settings(file, p, body, start)?
         let usage = if body.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-        (prompt, thinks, shown, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?)
+        (prompt, thinks, shown, taste, most, body.bool_or("stream", false)?, usage, body.bool_or("cache_prompt", true)?, body.bool_or("save", true)?)
     } catch {
         BadRequest { why } => {
             reply(fd, 400, error_json(400, why))
@@ -371,7 +394,7 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
             return
         }
     }
-    let (prompt, thinks, shown, taste, most, stream, usage, remembers) = asked
+    let (prompt, thinks, shown, taste, most, stream, usage, remembers, saves) = asked
     if job.wish is .Prompt {
         let (text, ids) = (std.bytes.Bytes.new(), "")
         for i in prompt {
@@ -379,6 +402,13 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
             ids.push(if ids.is_empty() { "${word_of(i)}" } else { ",${word_of(i)}" })
         }
         reply(fd, 200, "{\"prompt\":${quoted(std.text.from_utf8_lossy(text.view_of()))},\"tokens\":[$ids]}")
+        return
+    }
+    if job.wish is .Forget {
+        try {
+            let (gone, pictures) = forget(m, mut talks, t, marks, file, part, body, prompt, shown)?
+            reply(fd, 200, "{\"success\":true,\"conversations\":$gone,\"pictures\":$pictures}")
+        } catch { std.sys.IoError { path, .. } => reply(fd, 500, error_json(500, "could not delete $path")) }
         return
     }
     let same_most: u64 = 0
@@ -422,6 +452,9 @@ fn answer(mut m: Model, mut talks: Talks, file: [u8], part: [u8], t: Tokenizer, 
             _ => ?,
         }
     }
+    // Only now, as the conversation from before has its own wish.
+    talks.private = !saves
+    if !saves { talks.stops.clear() }
     if !remembers { m.forget()? }
     let pictures = shown.len()
     m.show(move shown)?
